@@ -1,2 +1,2 @@
 """GRIND real2sim: rebuild recorded robot episodes as physical simulation scenes."""
-__version__ = "0.2.0"
+__version__ = "0.3.0"

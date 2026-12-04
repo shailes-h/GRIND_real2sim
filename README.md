@@ -13,6 +13,7 @@ The repository grows one tested step at a time. Each version below is tagged.
 |---|---|---|
 | v0.1 | Episode extraction from the dataset into per-episode folders | `pytest` |
 | v0.2 | Host environment for the Real2Worlds2Real harness: Python 3.12 venv and Blender 4.5 LTS | `setup/harness.sh`, `pytest` |
+| v0.3 | Simulator runtime for the harness checks: PhysX on Isaac Sim 5.1 / Isaac Lab 2.3, review renders on Isaac Sim 6 through a launcher stand-in | `setup/isaac.sh`, `pytest` |
 
 ## Layout
 
@@ -31,6 +32,7 @@ git clone --recurse-submodules <this repository>
 git -C third_party/sam-3d-objects apply ../../patches/sam-3d-objects.patch
 pip install -e . pytest
 setup/harness.sh            # harness venv and Blender; writes env.local.sh
+GRIND_ISAACSIM6_PYTHON=/path/to/isaacsim6/bin/python setup/isaac.sh   # Isaac Sim 5.1 + Isaac Lab 2.3 for physics checks
 source env.local.sh
 ```
 
