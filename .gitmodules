@@ -1,0 +1,8 @@
+[submodule "third_party/real2worlds2real"]
+	path = third_party/real2worlds2real
+	url = https://github.com/real2worlds2real/real2worlds2real
+	ignore = dirty
+[submodule "third_party/sam-3d-objects"]
+	path = third_party/sam-3d-objects
+	url = https://github.com/facebookresearch/sam-3d-objects.git
+	ignore = dirty

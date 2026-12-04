@@ -1,0 +1,26 @@
+diff --git a/sam3d_objects/model/backbone/tdfy_dit/representations/mesh/flexicubes/flexicubes.py b/sam3d_objects/model/backbone/tdfy_dit/representations/mesh/flexicubes/flexicubes.py
+index 583b5e3..867b8ae 100644
+--- a/sam3d_objects/model/backbone/tdfy_dit/representations/mesh/flexicubes/flexicubes.py
++++ b/sam3d_objects/model/backbone/tdfy_dit/representations/mesh/flexicubes/flexicubes.py
+@@ -15,7 +15,20 @@
+ # limitations under the License.
+ import torch
+ from .tables import *
+-from kaolin.utils.testing import check_tensor
++try:
++    from kaolin.utils.testing import check_tensor
++except ImportError:  # LOCAL PATCH (rcsam3d): kaolin not installed; minimal local replacement
++    def check_tensor(tensor, shape=None, dtype=None, device=None, throw=True):
++        ok = True
++        if shape is not None:
++            ok = len(shape) == tensor.ndim and all(s is None or s == d for s, d in zip(shape, tensor.shape))
++        if ok and dtype is not None:
++            ok = tensor.dtype == dtype
++        if ok and device is not None:
++            ok = tensor.device.type == torch.device(device).type
++        if not ok and throw:
++            raise ValueError(f"check_tensor failed: got shape {tuple(tensor.shape)}, dtype {tensor.dtype}, expected shape {shape}, dtype {dtype}")
++        return ok
+ 
+ __all__ = [
+     'FlexiCubes'
