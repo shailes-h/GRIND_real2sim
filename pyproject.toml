@@ -1,0 +1,12 @@
+[project]
+name = "grind-real2sim"
+version = "0.1.0"
+description = "Rebuild recorded robot episodes as physical simulation scenes"
+requires-python = ">=3.10"
+dependencies = ["numpy", "pandas", "pyarrow", "av"]
+
+[tool.setuptools.packages.find]
+include = ["grind*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

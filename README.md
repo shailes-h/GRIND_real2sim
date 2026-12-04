@@ -1,0 +1,39 @@
+# GRIND real2sim
+
+Rebuild recorded robot episodes as physical simulation scenes: real mesh assets, the real robot model, and a
+replay that reproduces what happened in the recording.
+
+Source data: [RoboColosseum-25K](https://huggingface.co/datasets/RoboColosseum/RoboColosseum-25K) (fixed top camera,
+two wrist cameras, joint trajectories). Reconstruction follows
+[Real2Worlds2Real](https://github.com/real2worlds2real/real2worlds2real) wherever its tools accept this input.
+
+The repository grows one tested step at a time. Each version below is tagged.
+
+| Version | Adds | Check |
+|---|---|---|
+| v0.1 | Episode extraction from the dataset into per-episode folders | `pytest` |
+
+## Layout
+
+| Path | Content |
+|---|---|
+| `grind/` | The Python package |
+| `tests/` | Tests; those that need the dataset are skipped without it |
+| `third_party/` | Upstream code as git submodules, kept at upstream commits |
+| `patches/` | Local changes to submodules, applied in the working tree only |
+| `data/`, `episodes/`, `runs/` | Dataset copy, extracted episodes and outputs (not committed) |
+
+## Setup
+
+```sh
+git clone --recurse-submodules <this repository>
+git -C third_party/sam-3d-objects apply ../../patches/sam-3d-objects.patch
+pip install -e . pytest
+```
+
+Place the dataset under `data/RoboColosseum-25K`, then:
+
+```sh
+python -m grind.data.extract bimanual-yam/000826 bimanual-yam/004248
+pytest
+```

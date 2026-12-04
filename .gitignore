@@ -1,0 +1,11 @@
+# local data, inputs and outputs: never committed
+/data/
+/episodes/
+/runs/
+/_legacy/
+/third_party/sam3_weights/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+*.log
