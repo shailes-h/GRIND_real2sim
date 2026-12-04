@@ -35,6 +35,7 @@ export PATH="$ENV/bin:\$PATH"  # isaac
 export GRIND_ISAACLAB_ROOT="$LAB"  # isaac
 export GRIND_ISAACSIM6_PYTHON="$GRIND_ISAACSIM6_PYTHON"  # isaac
 export REAL2SIM_SIM_RUNTIME=local  # isaac
+export REAL2SIM_PHYSICS_DEVICE=cpu  # isaac: CPU PhysX, so thin objects can request CCD
 export REAL2SIM_ISAACLAB_ROOT="$ROOT/grind/adapters/isaaclab_root"  # isaac
 export OMNI_KIT_ACCEPT_EULA=YES TERM="\${TERM:-xterm}"  # isaac
 EOF
