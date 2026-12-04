@@ -6,3 +6,6 @@
 	path = third_party/sam-3d-objects
 	url = https://github.com/facebookresearch/sam-3d-objects.git
 	ignore = dirty
+[submodule "third_party/i2rt"]
+	path = third_party/i2rt
+	url = https://github.com/i2rt-robotics/i2rt
