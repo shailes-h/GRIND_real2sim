@@ -17,6 +17,7 @@ The repository grows one tested step at a time. Each version below is tagged.
 | v0.4 | Bimanual YAM robot model: simulation URDF built from the vendor files, forward kinematics, posed meshes | `pytest` |
 | v0.5 | Camera calibration from the robot's own outline: top camera pose, focal and arm spacing; wrist camera mounts | `pytest`; held-out outline error 1.4-2 px (top camera) |
 | v0.6 | Metric scene layout: table plane, each object's size and pose at the first and last frame, fitted through the calibrated camera; object models as Blender sources under `scenes/` | `pytest`; object outlines within 0.5-1.2 px at the first frame |
+| v0.7 | Robot replay in Isaac Sim 6: both arms at the calibrated spacing follow the recorded motion; renders from the calibrated cameras | `pytest`; TCP within 0.03 mm rms of the recording, simulated outline within 0.15 px of the calibrated model |
 
 ## Layout
 

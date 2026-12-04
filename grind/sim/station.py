@@ -1,0 +1,176 @@
+"""The simulated station: both YAM arms as one fixed-base articulation at the calibrated spacing, on a USD stage.
+
+Runs inside Isaac Sim (import after `SimulationApp` exists).  World frame = station frame = left arm base.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass
+
+import isaacsim.core.experimental.utils.app as app_utils
+import isaacsim.core.experimental.utils.stage as stage_utils
+import numpy as np
+from isaacsim.core.experimental.prims import Articulation
+from isaacsim.core.experimental.utils.semantics import add_labels
+from pxr import Gf, PhysxSchema, Sdf, Usd, UsdGeom, UsdLux, UsdPhysics, UsdShade
+
+from ..robots.sim_urdf import ARMS, ensure_sim_urdf
+from ..robots.yam import YamStation
+from . import control
+
+ROBOT = "/World/robot"
+ROBOT_LABEL = "robot"
+LIMIT_SLACK = 0.01          # rad; recorded joint angles pass the model's limits by up to 0.001 rad (encoder zero)
+SOLVER_ITERATIONS = (32, 4)   # position, velocity
+ROBOT_COLOUR = (0.03, 0.03, 0.035)
+WHITE_LINKS = ("link2", "link3")   # upper arm and forearm are white on the recorded rigs
+TABLE_COLOUR = (0.75, 0.62, 0.45)
+
+
+@dataclass
+class Scene:
+    """What is in the station besides the robot.  Objects (USD file, pose, physics material) are added here."""
+    table_z: float = -0.02   # m, height of the supporting plane in the station frame
+
+
+def robot_usd() -> str:
+    """The simulation URDF converted to USD; converted again whenever the URDF changes."""
+    urdf = ensure_sim_urdf()
+    out = urdf.parent / "usd"
+    record = out / "source.json"
+    digest = hashlib.sha256(urdf.read_bytes()).hexdigest()
+    if record.exists():
+        cached = json.loads(record.read_text())
+        if cached["sha256"] == digest:
+            return cached["usd"]
+    app_utils.enable_extension("isaacsim.asset.importer.urdf")
+    from isaacsim.asset.importer.urdf import URDFImporter, URDFImporterConfig
+    usd = URDFImporter(URDFImporterConfig(
+        urdf_path=str(urdf), usd_path=str(out), fix_base=True, collision_type="Convex Decomposition",
+        allow_self_collision=True, joint_drive_type="force", joint_target_type="position")).import_urdf()
+    record.write_text(json.dumps(dict(sha256=digest, usd=usd)))
+    return usd
+
+
+def _surface(stage: Usd.Stage, path: str, colour, roughness: float) -> UsdShade.Material:
+    material = UsdShade.Material.Define(stage, path)
+    shader = UsdShade.Shader.Define(stage, path + "/Shader")
+    shader.CreateIdAttr("UsdPreviewSurface")
+    shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*colour))
+    shader.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(roughness)
+    material.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), "surface")
+    return material
+
+
+def _friction(stage: Usd.Stage, path: str, static: float, dynamic: float) -> UsdShade.Material:
+    material = UsdShade.Material.Define(stage, path)
+    api = UsdPhysics.MaterialAPI.Apply(material.GetPrim())
+    api.CreateStaticFrictionAttr(static)
+    api.CreateDynamicFrictionAttr(dynamic)
+    api.CreateRestitutionAttr(0.0)
+    return material
+
+
+def link_prim(stage: Usd.Stage, link: str) -> Usd.Prim:
+    (prim,) = [p for p in Usd.PrimRange(stage.GetPrimAtPath(ROBOT)) if p.GetName() == link and p.HasAPI(UsdPhysics.RigidBodyAPI)]
+    return prim
+
+
+def _add_robot(stage: Usd.Stage, station: YamStation):
+    stage_utils.add_reference_to_stage(robot_usd(), ROBOT, variants=[("Physics", "physx")])
+    add_labels(ROBOT, labels=ROBOT_LABEL)
+    joints = {p.GetName(): p for p in Usd.PrimRange(stage.GetPrimAtPath(ROBOT)) if p.IsA(UsdPhysics.Joint)}
+
+    # the measured spacing of the arm bases: the right base is welded to the left one
+    weld = UsdPhysics.Joint(joints["right_base_joint"])
+    position = Gf.Vec3f(weld.GetLocalPos0Attr().Get()) + Gf.Vec3f(*station.right_base_offset.tolist())
+    weld.GetLocalPos0Attr().Set(position)
+    link_prim(stage, "right_base").GetAttribute("xformOp:translate").Set(Gf.Vec3d(position))
+
+    for name, joint in station.urdf.joints.items():
+        if joint.type == "revolute":
+            revolute = UsdPhysics.RevoluteJoint(joints[name])
+            revolute.GetLowerLimitAttr().Set(float(np.degrees(joint.lower - LIMIT_SLACK)))
+            revolute.GetUpperLimitAttr().Set(float(np.degrees(joint.upper + LIMIT_SLACK)))
+
+    (root,) = [p for p in Usd.PrimRange(stage.GetPrimAtPath(ROBOT)) if p.HasAPI(UsdPhysics.ArticulationRootAPI)]
+    solver = PhysxSchema.PhysxArticulationAPI.Apply(root)
+    solver.CreateEnabledSelfCollisionsAttr(True)      # arm against arm, finger against finger; neighbours never collide
+    solver.CreateSolverPositionIterationCountAttr(SOLVER_ITERATIONS[0])
+    solver.CreateSolverVelocityIterationCountAttr(SOLVER_ITERATIONS[1])
+
+    pad = _friction(stage, "/World/materials/finger_pad", control.PAD_STATIC_FRICTION, control.PAD_DYNAMIC_FRICTION)
+    dark = _surface(stage, "/World/materials/robot_dark", ROBOT_COLOUR, 0.45)
+    white = _surface(stage, "/World/materials/robot_white", (0.85, 0.85, 0.85), 0.4)
+    for prim in Usd.PrimRange(stage.GetPrimAtPath(ROBOT)):
+        if prim.IsA(UsdGeom.Cube) and "_tip_" in prim.GetParent().GetName():        # fingertip pad boxes
+            UsdShade.MaterialBindingAPI.Apply(prim).Bind(pad, UsdShade.Tokens.weakerThanDescendants, "physics")
+        if prim.IsInstance():           # link meshes are instances: their look is set from outside
+            look = white if prim.GetName() in WHITE_LINKS else dark
+            UsdShade.MaterialBindingAPI.Apply(prim).Bind(look, UsdShade.Tokens.strongerThanDescendants)
+
+
+def _add_table(stage: Usd.Stage, scene: Scene):
+    """A wide slab whose top is the supporting plane."""
+    thickness = 0.05
+    slab = UsdGeom.Cube.Define(stage, "/World/table")
+    slab.AddTranslateOp().Set(Gf.Vec3d(0.3, -0.3, scene.table_z - thickness / 2))
+    slab.AddScaleOp().Set(Gf.Vec3d(3.0, 3.0, thickness / 2))
+    slab.CreateSizeAttr(2.0)
+    UsdPhysics.CollisionAPI.Apply(slab.GetPrim())
+    binding = UsdShade.MaterialBindingAPI.Apply(slab.GetPrim())
+    binding.Bind(_surface(stage, "/World/materials/table", TABLE_COLOUR, 0.6))
+    binding.Bind(_friction(stage, "/World/materials/table_friction", 0.6, 0.5), UsdShade.Tokens.weakerThanDescendants, "physics")
+
+
+def _add_lights(stage: Usd.Stage):
+    dome = UsdLux.DomeLight.Define(stage, "/World/lights/dome")
+    dome.CreateIntensityAttr(500.0)
+    ceiling = UsdLux.RectLight.Define(stage, "/World/lights/ceiling")
+    ceiling.CreateIntensityAttr(4000.0)
+    ceiling.CreateWidthAttr(1.2)
+    ceiling.CreateHeightAttr(1.2)
+    ceiling.AddTranslateOp().Set(Gf.Vec3d(0.3, -0.3, 2.0))        # faces down (-z) as defined
+
+
+def build(station: YamStation, scene: Scene) -> Usd.Stage:
+    """A new stage with physics scene, robot, table and lights.  Nothing is simulating yet."""
+    stage = stage_utils.create_new_stage()
+    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+    UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+    physics = UsdPhysics.Scene.Define(stage, "/World/physics")
+    physics.CreateGravityDirectionAttr(Gf.Vec3f(0, 0, -1))
+    physics.CreateGravityMagnitudeAttr(9.81)
+    physx = PhysxSchema.PhysxSceneAPI.Apply(physics.GetPrim())
+    physx.CreateSolverTypeAttr("TGS")
+    physx.CreateEnableStabilizationAttr(False)
+    _add_robot(stage, station)
+    _add_table(stage, scene)
+    _add_lights(stage)
+    return stage
+
+
+def articulation(reference_joints: list[str]) -> tuple[Articulation, np.ndarray]:
+    """The robot with its drives set up (call once the stage is playing), and the DOF indices of `reference_joints`.
+
+    Driven joints get the servo constants of `grind.sim.control`; the mirrored finger joints get no drive of
+    their own (the mimic constraint moves them).  Gravity is off on every robot link: the real controller
+    compensates it, and its residual is part of the recorded motion.
+    """
+    robot = Articulation(ROBOT)
+    names = list(robot.dof_names)
+    stiffness, damping = np.zeros(len(names), np.float32), np.zeros(len(names), np.float32)
+    effort, speed = np.zeros(len(names), np.float32), np.full(len(names), control.FINGER_MAX_SPEED, np.float32)
+    for arm in ARMS:
+        for i in range(6):
+            j = names.index(f"{arm}_joint{i + 1}")
+            stiffness[j], damping[j] = control.ARM_STIFFNESS, control.ARM_DAMPING
+            effort[j], speed[j] = control.ARM_MAX_EFFORT[i], control.ARM_MAX_SPEED[i]
+        j = names.index(f"{arm}_joint7")
+        stiffness[j], damping[j], effort[j] = control.FINGER_STIFFNESS, control.FINGER_DAMPING, control.FINGER_MAX_FORCE
+    robot.set_dof_gains(stiffness, damping)
+    robot.set_dof_max_efforts(effort)
+    robot.set_dof_max_velocities(speed)
+    robot.set_link_enabled_gravities(False)
+    return robot, np.array([names.index(j) for j in reference_joints])
