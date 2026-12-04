@@ -1,0 +1,215 @@
+{
+ "_comment": "Measured layout of the 004248 environment, station frame (left arm base), metres. See README notes in build_scene.py.",
+ "desk": {
+  "top_z": 0.0326,
+  "back_x0": 0.888,
+  "slope": 0.035,
+  "depth": 0.83,
+  "y_min": -1.62,
+  "y_max": 1.12,
+  "thickness": 0.025
+ },
+ "upstand": {
+  "top_z": 0.184,
+  "thickness": 0.018
+ },
+ "rail": {
+  "z0": 0.184,
+  "z1": 0.207,
+  "proud": 0.01
+ },
+ "wall": {
+  "top_z": 1.9
+ },
+ "plates": [
+  {
+   "name": "switch",
+   "y": 0.006,
+   "w": 0.086,
+   "h": 0.086
+  },
+  {
+   "name": "spur",
+   "y": -0.132,
+   "w": 0.086,
+   "h": 0.086
+  },
+  {
+   "name": "twin_socket",
+   "y": -0.3,
+   "w": 0.146,
+   "h": 0.086
+  },
+  {
+   "name": "blank",
+   "y": -0.5,
+   "w": 0.146,
+   "h": 0.086
+  }
+ ],
+ "plate_z": 0.116,
+ "plate_depth": 0.009,
+ "texture": {
+  "x0": 0.0,
+  "x1": 0.92,
+  "y0": -1.62,
+  "y1": 1.12,
+  "res": 0.001
+ },
+ "desk_roughness": 0.32,
+ "desk_coat": 0.0,
+ "albedo_max": 0.62,
+ "colors": {
+  "desk_flat": [
+   0.6,
+   0.62,
+   0.59
+  ],
+  "rail": [
+   0.2,
+   0.09,
+   0.05
+  ],
+  "wall": [
+   0.3,
+   0.22,
+   0.19
+  ],
+  "cardboard": [
+   0.35,
+   0.27,
+   0.17
+  ],
+  "shell": [
+   0.6,
+   0.6,
+   0.58
+  ],
+  "floor": [
+   0.25,
+   0.25,
+   0.25
+  ]
+ },
+ "room": {
+  "desk_height": 0.75,
+  "ceiling_z": 1.9,
+  "x_min": -3.0,
+  "y_min": -3.5,
+  "y_max": 3.5
+ },
+ "box": {
+  "corner": [
+   0.77,
+   0.48
+  ],
+  "yaw_deg": 71.4,
+  "size": [
+   0.3,
+   0.25,
+   0.3
+  ]
+ },
+ "fork": {
+  "tip": [
+   0.63,
+   0.365
+  ],
+  "handle_end": [
+   0.505,
+   0.48
+  ]
+ },
+ "sticks": {
+  "tip": [
+   0.69,
+   0.45
+  ],
+  "end": [
+   0.56,
+   0.545
+  ]
+ },
+ "rig": {
+  "plate": 0.01,
+  "profile": 0.04,
+  "y_min": -0.7,
+  "y_max": 0.2
+ },
+ "lights": {
+  "color": [
+   1.0,
+   1.0,
+   1.0
+  ],
+  "fill_color": [
+   1.0,
+   1.0,
+   1.0
+  ],
+  "fill_strength": 0.113,
+  "usd_nits_per_radiance": 1280.0,
+  "usd_dome_per_strength": 1280.0,
+  "panels": [
+   {
+    "x": -1.1,
+    "y": -1.7,
+    "size": [
+     0.6,
+     0.6
+    ],
+    "watts": 9.38
+   },
+   {
+    "x": -1.1,
+    "y": -0.5,
+    "size": [
+     0.6,
+     0.6
+    ],
+    "watts": 9.38
+   },
+   {
+    "x": -1.1,
+    "y": 1.6,
+    "size": [
+     0.6,
+     0.6
+    ],
+    "watts": 9.38
+   },
+   {
+    "x": 0.3,
+    "y": -1.7,
+    "size": [
+     0.6,
+     0.6
+    ],
+    "watts": 4.69
+   },
+   {
+    "x": 0.3,
+    "y": -0.5,
+    "size": [
+     0.6,
+     0.6
+    ],
+    "watts": 4.69
+   },
+   {
+    "x": 0.3,
+    "y": 1.6,
+    "size": [
+     0.6,
+     0.6
+    ],
+    "watts": 4.69
+   }
+  ]
+ },
+ "base_gain": [
+  1.0,
+  1.066,
+  1.085
+ ]
+}

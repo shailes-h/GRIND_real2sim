@@ -1,0 +1,38 @@
+{
+ "far_left": [
+  0.6877033325346902,
+  0.2655715460699035
+ ],
+ "far_right": [
+  0.6782830561901172,
+  -0.5764762628325485
+ ],
+ "near_right": [
+  -0.1,
+  -0.5445549333121298
+ ],
+ "near_left": [
+  -0.1,
+  0.24971647689755616
+ ],
+ "note": "near corners: side lines extended to the assumed near edge under the rail",
+ "width_far": 0.8421005011777564,
+ "layout_corners": {
+  "u_min/v_min": [
+   0.0668,
+   -0.5855
+  ],
+  "u_min/v_max": [
+   0.0486,
+   0.2529
+  ],
+  "u_max/v_min": [
+   0.7055,
+   -0.5715
+  ],
+  "u_max/v_max": [
+   0.6872,
+   0.2668
+  ]
+ }
+}
