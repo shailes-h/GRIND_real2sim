@@ -16,12 +16,14 @@ The repository grows one tested step at a time. Each version below is tagged.
 | v0.3 | Simulator runtime for the harness checks: PhysX on Isaac Sim 5.1 / Isaac Lab 2.3, review renders on Isaac Sim 6 through a launcher stand-in | `setup/isaac.sh`, `pytest` |
 | v0.4 | Bimanual YAM robot model: simulation URDF built from the vendor files, forward kinematics, posed meshes | `pytest` |
 | v0.5 | Camera calibration from the robot's own outline: top camera pose, focal and arm spacing; wrist camera mounts | `pytest`; held-out outline error 1.4-2 px (top camera) |
+| v0.6 | Metric scene layout: table plane, each object's size and pose at the first and last frame, fitted through the calibrated camera; object models as Blender sources under `scenes/` | `pytest`; object outlines within 0.5-1.2 px at the first frame |
 
 ## Layout
 
 | Path | Content |
 |---|---|
 | `grind/` | The Python package |
+| `scenes/` | Per-episode sources: object list and the agent-written Blender model of each object |
 | `tests/` | Tests; those that need the dataset are skipped without it |
 | `third_party/` | Upstream code as git submodules, kept at upstream commits |
 | `patches/` | Local changes to submodules, applied in the working tree only |

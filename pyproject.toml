@@ -1,6 +1,6 @@
 [project]
 name = "grind-real2sim"
-version = "0.5.0"
+version = "0.6.0"
 description = "Rebuild recorded robot episodes as physical simulation scenes"
 requires-python = ">=3.10"
 dependencies = ["numpy", "pandas", "pyarrow", "av", "scipy", "opencv-python", "trimesh"]

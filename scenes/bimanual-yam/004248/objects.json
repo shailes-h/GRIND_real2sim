@@ -1,0 +1,10 @@
+{
+ "surroundings": "The table fills the head view on all sides. The left wrist camera shows a wall with sockets behind its far edge, and a white box and cutlery lying on the table beyond the far left of the head view.",
+ "objects": [
+  {"name": "tray", "prompts": ["black tray"], "run": "runs/004248/tasks/run-20261204T140731Z-3e3aa43e", "attempt": "attempt-005",
+   "scale_applied": 0.873, "scale_from": "attempt-004"},
+  {"name": "screwdriver", "prompts": ["screwdriver"], "run": "runs/004248/tasks/run-20261204T140629Z-b8d64077", "attempt": "attempt-003",
+   "scale_applied": 1.042, "scale_from": "attempt-002",
+   "on_final": "tray"}
+ ]
+}

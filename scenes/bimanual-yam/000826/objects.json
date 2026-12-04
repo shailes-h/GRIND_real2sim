@@ -1,0 +1,12 @@
+{
+ "surroundings": "Free-standing table; the head view shows its far, left and right edges. Beyond them: carpet tiles on the floor (grey with orange patches), a blue trolley past the far left corner, a grey panel leaning over the near right corner. Along the near side a black rail carries the two arm bases.",
+ "objects": [
+  {"name": "pot", "prompts": ["metal pot", "black pot", "pot"], "run": "runs/000826/tasks/run-20261204T133656Z-724ba9ce", "attempt": "attempt-007",
+   "scale_applied": 0.952, "scale_from": "attempt-006", "thin_parts": true},
+  {"name": "ball", "prompts": ["orange ball"], "run": "runs/000826/tasks/run-20261204T133903Z-9144be53", "attempt": "attempt-004",
+   "scale_applied": 1.083, "scale_from": "attempt-003",
+   "on": "pot"},
+  {"name": "tin", "prompts": ["small blue box", "blue tin"], "run": "runs/000826/tasks/run-20261204T132752Z-695c1526", "attempt": "attempt-006",
+   "on_final": "pot"}
+ ]
+}
