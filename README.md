@@ -12,6 +12,7 @@ The repository grows one tested step at a time. Each version below is tagged.
 | Version | Adds | Check |
 |---|---|---|
 | v0.1 | Episode extraction from the dataset into per-episode folders | `pytest` |
+| v0.2 | Host environment for the Real2Worlds2Real harness: Python 3.12 venv and Blender 4.5 LTS | `setup/harness.sh`, `pytest` |
 
 ## Layout
 
@@ -29,6 +30,8 @@ The repository grows one tested step at a time. Each version below is tagged.
 git clone --recurse-submodules <this repository>
 git -C third_party/sam-3d-objects apply ../../patches/sam-3d-objects.patch
 pip install -e . pytest
+setup/harness.sh            # harness venv and Blender; writes env.local.sh
+source env.local.sh
 ```
 
 Place the dataset under `data/RoboColosseum-25K`, then:
