@@ -31,16 +31,37 @@ def add_camera(stage: Usd.Stage, path: str, camera: Camera):
     prim.AddTransformOp().Set(Gf.Matrix4d(*(camera.T_station_cam @ CV_TO_USD).T.flatten().tolist()))
 
 
+def srgb_to_linear(image: np.ndarray) -> np.ndarray:
+    """uint8 sRGB -> float linear light in [0, 1]."""
+    x = image.astype(np.float32) / 255
+    return np.where(x <= 0.04045, x / 12.92, ((x + 0.055) / 1.055) ** 2.4)
+
+
+def linear_to_srgb(light: np.ndarray) -> np.ndarray:
+    x = np.clip(light, 0.0, 1.0)
+    return np.round(255 * np.where(x <= 0.0031308, 12.92 * x, 1.055 * x ** (1 / 2.4) - 0.055)).astype(np.uint8)
+
+
 class Renderer:
     """Path-traced colour images of several cameras and the robot mask of one of them."""
 
-    def __init__(self, cameras: dict[str, tuple[str, Camera]], mask_camera: str):
-        """`cameras`: name -> (camera prim path, Camera)."""
+    def __init__(self, cameras: dict[str, tuple[str, Camera]], mask_camera: str, measured_light: bool,
+                 shading: dict[str, np.ndarray]):
+        """`cameras`: name -> (camera prim path, Camera).
+
+        `measured_light`: the stage's lights were fitted to the recording for a linear camera response, so the
+        renderer's filmic curve and auto exposure are switched off.
+        `shading`: camera name -> (H, W, 3) gain applied to that camera's image in linear light (lens shading).
+        """
         settings = carb.settings.get_settings()
         settings.set("/rtx/rendermode", "PathTracing")
         settings.set("/rtx/pathtracing/spp", SAMPLES_PER_FRAME)
         settings.set("/rtx/pathtracing/totalSpp", SAMPLES_PER_FRAME)
         settings.set("/rtx/pathtracing/optixDenoiser/enabled", True)
+        if measured_light:
+            settings.set("/rtx/post/tonemap/op", 1)
+            settings.set("/rtx/post/histogram/enabled", False)
+        self.shading = shading
         self.colour = {}
         for name, (path, camera) in cameras.items():
             product = rep.create.render_product(path, (camera.width, camera.height))
@@ -56,6 +77,8 @@ class Renderer:
         """Camera name -> (H, W, 3) uint8 image of the stage as it is now, and the (H, W) bool robot mask."""
         rep.orchestrator.step(rt_subframes=1, delta_time=0.0)
         images = {name: np.ascontiguousarray(np.asarray(a.get_data())[..., :3]) for name, a in self.colour.items()}
+        for name, gain in self.shading.items():
+            images[name] = linear_to_srgb(srgb_to_linear(images[name]) * gain)
         labels = self.labels.get_data()
         robot = [int(i) for i, classes in labels["info"]["idToLabels"].items() if ROBOT_LABEL in classes.values()]
         return images, np.isin(labels["data"], robot)

@@ -20,7 +20,7 @@ def replay(*arguments):
 
 
 def test_first_seconds_follow_the_recording(tmp_path):
-    run = replay(str(EPISODE), "--out", str(tmp_path), "--seconds", "5", "--no-render")
+    run = replay(str(EPISODE), "--out", str(tmp_path), "--seconds", "5", "--no-render", "--robot-only")
     assert run.returncode == 0, run.stdout.decode()[-3000:]
     report = json.loads((tmp_path / "tracking.json").read_text())
     assert report["frames"] >= 30 and not report["rendered"]

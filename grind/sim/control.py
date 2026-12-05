@@ -28,7 +28,7 @@ from dataclasses import dataclass
 
 import numpy as np
 from scipy.interpolate import PchipInterpolator
-from scipy.ndimage import binary_opening
+from scipy.ndimage import binary_opening, binary_propagation
 
 from ..robots.yam import ARMS, YamStation
 
@@ -45,6 +45,17 @@ ARM_DAMPING = 1.0e3                                         # N m s / rad
 ARM_MAX_EFFORT = (28.0, 28.0, 28.0, 10.0, 10.0, 10.0)       # N m
 ARM_MAX_SPEED = (10.0, 10.0, 10.0, 30.0, 30.0, 30.0)        # rad / s
 
+# The real joint controller (third_party/i2rt/i2rt/robots/config/yam_v1.yml): torque = kp (command - position)
+# - kd velocity, on top of gravity and friction compensation.  The recording holds command and position, so the
+# torque the real arm had available at each moment is known, and the stiff simulated servo is not allowed more
+# than that plus a margin: a millimetre of scene error then pushes as softly as the real arm would have, instead
+# of with the full motor torque.  The margin covers what the recording does not show (the friction feed-forward
+# of 0.3 / 0.06 N m, gravity compensation error, torque between two frames).
+REAL_KP = (80.0, 80.0, 80.0, 10.0, 10.0, 10.0)              # N m / rad
+REAL_KD = (5.0, 5.0, 5.0, 1.5, 1.5, 1.5)                    # N m s / rad
+EFFORT_MARGIN = (2.8, 2.8, 2.8, 1.0, 1.0, 1.0)              # N m, a tenth of the motor range
+EFFORT_WINDOW = 3                                           # frames on either side whose torque counts (0.1 s)
+
 # Gripper servo, from third_party/i2rt/i2rt/robots/config/linear_4310.yml and get_robot.py, converted from the
 # motor (rad, N m) to the driven finger joint (m, N).  The other finger mirrors it through the mimic joint, so
 # a force f on the driven joint clamps an object with f / 2 between the fingers.
@@ -60,27 +71,33 @@ FINGER_STIFFNESS = 0.1 * MOTOR_KP * _RAD_PER_FINGER_M ** 2  # N / m     (3.7e4)
 FINGER_DAMPING = MOTOR_KD * _RAD_PER_FINGER_M ** 2          # N s / m   (9.4e3)
 FINGER_MAX_FORCE = 2 * CLAMP_FORCE                          # N on the driven joint
 FINGER_MAX_SPEED = 30.0 / _RAD_PER_FINGER_M                 # m / s, DM4310 speed range
-# How far inside a held object the finger target is put.  Measured on clamped blocks 6-60 mm wide: 10 mm gives
+# How far inside a held object the finger target is put.  Measured on clamped blocks 6-60 mm wide (with box-shaped
+# fingertip colliders, before the fingers got their hulls; not measured again since): 10 mm gives
 # 50.0 N per finger, steady; 5 mm chatters (44 +- 6 N), 20-30 mm overshoots the limit by 5-9 %.
 SQUEEZE_DEPTH = 0.010                                       # m
 
-# Fingertips are printed from a flexible filament with a knurled face.  Rubber-like pads on cardboard, plastic
+# Fingertips are printed from a flexible filament with a knurled face.  Rubber-like fingers on cardboard, plastic
 # or metal: friction coefficients around 1 (assumed; not measured on this gripper).
 PAD_STATIC_FRICTION = 1.0
 PAD_DYNAMIC_FRICTION = 0.8
 
-# A gripper is blocked when its command is at least BLOCK_MARGIN (of the full opening) tighter than its state
-# while the fingers close slower than CLOSING_SPEED (per frame), for BLOCK_FRAMES frames or more.  In free
-# motion the state follows the command within 0.015 once the fingers stop, and closes faster while they move.
+# A gripper starts to hold something when its command is at least BLOCK_MARGIN (of the full opening) tighter than
+# its state while the fingers close slower than CLOSING_SPEED (per frame), for BLOCK_FRAMES frames or more.  In
+# free motion the state follows the command within 0.015 once the fingers stop, and closes faster while they
+# move.  Once holding, it keeps squeezing with the full clamping force for as long as the fingers stay stalled
+# with the command more than CLAMP_MARGIN tighter than the state: that error already saturates the real force
+# limit (kp 20 N m/rad over 6.57 rad of stroke against 0.73 N m for 50 N).
 BLOCK_MARGIN = 0.03
 CLOSING_SPEED = 0.01
 BLOCK_FRAMES = 5
+CLAMP_MARGIN = CLAMP_FORCE * OPENING_STROKE / (MOTOR_KP * MOTOR_STROKE ** 2)      # 0.0056 of the opening
 
 
 def blocked(state: np.ndarray, action: np.ndarray) -> np.ndarray:
     """(T,) gripper openings and commands in [0, 1] -> (T,) bool, the frames in which the gripper squeezes something."""
-    held = (state - action > BLOCK_MARGIN) & (-np.gradient(state) < CLOSING_SPEED)
-    return binary_opening(held, np.ones(BLOCK_FRAMES, bool))
+    stalled = -np.gradient(state) < CLOSING_SPEED
+    onset = binary_opening((state - action > BLOCK_MARGIN) & stalled, np.ones(BLOCK_FRAMES, bool))
+    return binary_propagation(onset, mask=(state - action > CLAMP_MARGIN) & stalled)
 
 
 def joint_targets(station: YamStation, state: np.ndarray, action: np.ndarray) -> tuple[dict[str, np.ndarray], np.ndarray]:
@@ -94,6 +111,18 @@ def joint_targets(station: YamStation, state: np.ndarray, action: np.ndarray) ->
     for a, arm in enumerate(ARMS):
         targets[f"{arm}_joint7"] = targets[f"{arm}_joint7"] - SQUEEZE_DEPTH * held[:, a]
     return targets, held
+
+
+def arm_effort_limits(state: np.ndarray, action: np.ndarray, velocity: np.ndarray) -> np.ndarray:
+    """Per frame, the torque each arm joint may use: (T, 6) rad commands, positions and rad/s -> (T, 6) N m.
+
+    The largest torque of the real controller within EFFORT_WINDOW frames, plus EFFORT_MARGIN, capped at the
+    motor range.
+    """
+    torque = np.abs(np.array(REAL_KP) * (action - state) - np.array(REAL_KD) * velocity)
+    padded = np.pad(torque, ((EFFORT_WINDOW, EFFORT_WINDOW), (0, 0)), mode="edge")
+    envelope = np.max([padded[i:i + len(torque)] for i in range(2 * EFFORT_WINDOW + 1)], axis=0)
+    return np.minimum(envelope + np.array(EFFORT_MARGIN), np.array(ARM_MAX_EFFORT))
 
 
 def frame_steps(capture_t: np.ndarray, dt: float = PHYSICS_DT) -> np.ndarray:
@@ -128,6 +157,7 @@ class Reference:
     frame_step: np.ndarray        # (T,) physics step of each recorded frame
     position: np.ndarray          # (N + 1, J) rad | m
     velocity: np.ndarray          # (N + 1, J) rad/s | m/s
+    max_effort: np.ndarray        # (N + 1, J) N m | N, what each drive may use at each step
     blocked: np.ndarray           # (T, 2) per arm, frames in which the gripper squeezes
 
     @staticmethod
@@ -136,4 +166,12 @@ class Reference:
         joints = list(targets)
         steps = frame_steps(episode.capture_t, dt)
         position, velocity = motion(steps, np.stack([targets[j] for j in joints], axis=1), dt)
-        return Reference(joints, steps, position, velocity, held)
+        limit = np.full((len(episode.state), len(joints)), FINGER_MAX_FORCE)
+        for a, arm in enumerate(ARMS):
+            cols = [joints.index(f"{arm}_joint{i + 1}") for i in range(6)]
+            limit[:, cols] = arm_effort_limits(episode.state[:, 7 * a:7 * a + 6], episode.action[:, 7 * a:7 * a + 6],
+                                               velocity[steps][:, cols])
+        # each frame's limit holds from the frame before it to the frame after it
+        frame = np.clip(np.searchsorted(steps, np.arange(steps[-1] + 1)), 0, len(steps) - 1)
+        max_effort = np.maximum(limit[frame], limit[np.maximum(frame - 1, 0)])
+        return Reference(joints, steps, position, velocity, max_effort, held)

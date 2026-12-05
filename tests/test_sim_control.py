@@ -91,5 +91,31 @@ def test_reference_of_a_recorded_episode():
         if not name.endswith("joint7"):
             np.testing.assert_allclose(reference.position[reference.frame_step, j], recorded[name], atol=1e-12)
     assert reference.position.shape == reference.velocity.shape == (reference.frame_step[-1] + 1, 14)
-    assert not reference.blocked[:, 0].any() and 30 < reference.blocked[:, 1].sum() < 60     # the right gripper holds the box
+    assert not reference.blocked[:, 0].any() and 50 < reference.blocked[:, 1].sum() < 70     # the right gripper holds the box
     assert np.abs(reference.velocity[:, :6]).max() < 6.0                                     # rad/s, within the motors' range
+
+
+def test_a_hold_lasts_while_the_command_stays_tighter_than_the_stalled_fingers():
+    state = np.concatenate([np.linspace(1.0, 0.4, 7), np.full(53, 0.4)])
+    action = np.concatenate([np.linspace(1.0, 0.2, 7), np.full(13, 0.2), np.full(20, 0.38), np.full(20, 0.4)])
+    mask = control.blocked(state, action)
+    assert mask[10:40].all()               # 0.02 tighter still saturates the force limit
+    assert not mask[40:].any()             # command back at the opening: no squeeze
+    assert not control.blocked(state, np.minimum(state, 0.38)).any()        # never tight enough to start a hold
+
+
+def test_effort_limit_is_the_real_controller_torque_plus_margin():
+    state = np.zeros((20, 6))
+    action = np.zeros((20, 6))
+    velocity = np.zeros((20, 6))
+    margin, motor = np.array(control.EFFORT_MARGIN), np.array(control.ARM_MAX_EFFORT)
+    np.testing.assert_allclose(control.arm_effort_limits(state, action, velocity), np.tile(margin, (20, 1)))
+    action[10] = 0.05                       # 4 N m on the large joints, 0.5 N m on the wrist
+    limit = control.arm_effort_limits(state, action, velocity)
+    w = control.EFFORT_WINDOW
+    np.testing.assert_allclose(limit[10 - w:10 + w + 1], np.tile(margin + 0.05 * np.array(control.REAL_KP), (2 * w + 1, 1)))
+    np.testing.assert_allclose(limit[[10 - w - 1, 10 + w + 1]], np.tile(margin, (2, 1)))
+    velocity[:] = 1.0                       # damping torque counts too
+    np.testing.assert_allclose(control.arm_effort_limits(state, state, velocity)[0], margin + np.array(control.REAL_KD))
+    action[:] = 1.0                         # far beyond the motors
+    np.testing.assert_allclose(control.arm_effort_limits(state, action, 0 * velocity), np.tile(motor, (20, 1)))

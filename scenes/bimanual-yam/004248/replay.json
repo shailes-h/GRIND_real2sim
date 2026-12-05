@@ -1,0 +1,13 @@
+{
+ "robot": {
+  "right_base_shift_mm": [0.0, 0.0, 10.5],
+  "evidence": "Forward kinematics of the recorded state puts the right fingertip 10.4-10.8 mm below the table plane for 89 frames (700-799, and 9 mm below at 378) while the real fingertip rests on the table beside the tray with about 1 N m of controller torque (right wrist and head frames 600-799). The table plane itself is the height at which the left fingertips press on it. The head camera looks straight down, so its calibration barely constrains the height of the right arm."
+ },
+ "objects": {
+  "screwdriver": {
+   "model_rotation_deg": [-4.0, 1.8, 0.3],
+   "lift_mm": -3.2,
+   "evidence": "The layout lays the model level; released on the table it settles onto its handle and the tip of the shank, which is this pose (the model origin, under the middle of the handle taper, ends 3.2 mm lower). Position and heading are unchanged."
+  }
+ }
+}

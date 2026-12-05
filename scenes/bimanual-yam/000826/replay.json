@@ -1,0 +1,8 @@
+{
+ "objects": {
+  "tin": {
+   "yaw_deg": 180,
+   "evidence": "The layout fixes the tin's heading only up to a half turn. In the right wrist camera at frames 100-120 the word on the lid starts ('ecl') at the end away from the gripper; a replay with the layout's heading shows the end of the word ('se') there. The half turn is about the model origin, the centre of the tin's underside, so its position is unchanged."
+  }
+ }
+}

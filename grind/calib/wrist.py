@@ -214,11 +214,16 @@ def calibrate_arm(episode: Episode, station: YamStation, arm: str, log=print) ->
     return record, ev, p
 
 
+def mounted_camera(record: dict, arm: str) -> Camera:
+    """The calibrated wrist camera of `arm` as mounted: its pose is in the `{arm}_gripper` (flange) frame."""
+    k = record[arm]["intrinsics"]
+    return Camera(k["width"], k["height"], k["fx"], k["fy"], k["cx"], k["cy"], np.array(record[arm]["T_gripper_cam"]), k["k1"])
+
+
 def wrist_camera(record: dict, station: YamStation, state: np.ndarray, arm: str) -> Camera:
     """The calibrated wrist camera of `arm`, posed in the station frame for one state (14,)."""
-    k = record[arm]["intrinsics"]
-    T = station.link_poses(state)[f"{arm}_gripper"][0] @ np.array(record[arm]["T_gripper_cam"])
-    return Camera(k["width"], k["height"], k["fx"], k["fy"], k["cx"], k["cy"], T, k["k1"])
+    mounted = mounted_camera(record, arm)
+    return mounted.moved(station.link_poses(state)[f"{arm}_gripper"][0] @ mounted.T_station_cam)
 
 
 def overlay(episode: Episode, ev: Evidence, p: np.ndarray, path: Path, n: int = 8):

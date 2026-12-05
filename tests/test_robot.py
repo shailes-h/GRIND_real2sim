@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
-from grind.robots.sim_urdf import VENDOR_URDF, build_sim_urdf, finger_pad
+from grind.robots.sim_urdf import VENDOR_URDF, build_sim_urdf, finger_collision
 from grind.robots.urdf import Urdf, rpy_matrix
 from grind.robots.yam import ARMS, FLANGE_T_TCP, STATE_DIM, TOP_CAMERA_LINK, YamStation
 
@@ -172,7 +172,7 @@ def test_sim_urdf_adds_what_the_simulator_needs(tmp_path):
     for name, found in collisions.items():
         assert len(found) == (0 if "camera" in name else 1), name
         if "tip" in name:
-            assert found[0].find("geometry/box") is not None
+            assert (tmp_path / found[0].find("geometry/mesh").get("filename")).exists()
         elif found:
             assert found[0].find("geometry/mesh").get("filename") == sim.find(f"link[@name='{name}']/visual/geometry/mesh").get("filename")
     for arm in ARMS:
@@ -182,16 +182,16 @@ def test_sim_urdf_adds_what_the_simulator_needs(tmp_path):
         assert a.attrib == b.attrib
 
 
-def test_finger_pads_face_each_other_across_the_tool_centre(station):
+def test_finger_hulls_face_each_other_across_the_tool_centre(station):
     poses = station.link_poses(np.zeros(STATE_DIM))                       # gripper closed
     for arm in ARMS:
         tcp = poses[f"{arm}_gripper"][0] @ FLANGE_T_TCP
         faces = []
         for side in ("left", "right"):
-            centre, rpy, size = finger_pad(station.urdf, arm, f"{arm}_tip_{side}")
-            np.testing.assert_allclose(size, [0.0364, 0.008, 0.057], atol=1e-4)
-            in_tcp = np.linalg.inv(tcp) @ poses[f"{arm}_tip_{side}"][0] @ np.append(centre, 1.0)
-            assert abs(in_tcp[0]) < 1e-3 and -0.055 < in_tcp[2] < 0.002
-            faces.append(in_tcp[1] - np.sign(in_tcp[1]) * size[1] / 2)    # the pad face nearer the tool centre
-        assert faces[0] * faces[1] < 0 or max(map(abs, faces)) < 2e-3     # opposite sides of the closing axis
+            hull = finger_collision(station.urdf, arm, f"{arm}_tip_{side}")
+            y = (np.linalg.inv(tcp) @ poses[f"{arm}_tip_{side}"][0] @ np.c_[hull.vertices, np.ones(len(hull.vertices))].T)[1]
+            faces.append(y[np.argmin(np.abs(y))])                         # the hull's face nearest the tool centre
+            assert (np.sign(np.median(y)) * (y - faces[-1]) >= 0).all()   # all of it lies behind that face
+            assert 0.015 < np.ptp(y) < 0.03                               # the finger frame, not the gap
+        assert np.sign(faces[0]) != np.sign(faces[1]) or max(map(abs, faces)) < 2e-3      # opposite sides of the closing axis
         assert abs(faces[0] - faces[1]) < 2e-3                            # closed: the gripping faces meet

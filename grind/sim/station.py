@@ -6,8 +6,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
-
 import isaacsim.core.experimental.utils.app as app_utils
 import isaacsim.core.experimental.utils.stage as stage_utils
 import numpy as np
@@ -18,20 +16,17 @@ from pxr import Gf, PhysxSchema, Sdf, Usd, UsdGeom, UsdLux, UsdPhysics, UsdShade
 from ..robots.sim_urdf import ARMS, ensure_sim_urdf
 from ..robots.yam import YamStation
 from . import control
+from .scene import Scene, SceneObject
 
 ROBOT = "/World/robot"
+OBJECTS = "/World/objects"
 ROBOT_LABEL = "robot"
 LIMIT_SLACK = 0.01          # rad; recorded joint angles pass the model's limits by up to 0.001 rad (encoder zero)
 SOLVER_ITERATIONS = (32, 4)   # position, velocity
 ROBOT_COLOUR = (0.03, 0.03, 0.035)
 WHITE_LINKS = ("link2", "link3")   # upper arm and forearm are white on the recorded rigs
+SILVER_COLOUR = (0.62, 0.64, 0.66)  # the camera bodies
 TABLE_COLOUR = (0.75, 0.62, 0.45)
-
-
-@dataclass
-class Scene:
-    """What is in the station besides the robot.  Objects (USD file, pose, physics material) are added here."""
-    table_z: float = -0.02   # m, height of the supporting plane in the station frame
 
 
 def robot_usd() -> str:
@@ -103,28 +98,24 @@ def _add_robot(stage: Usd.Stage, station: YamStation):
     pad = _friction(stage, "/World/materials/finger_pad", control.PAD_STATIC_FRICTION, control.PAD_DYNAMIC_FRICTION)
     dark = _surface(stage, "/World/materials/robot_dark", ROBOT_COLOUR, 0.45)
     white = _surface(stage, "/World/materials/robot_white", (0.85, 0.85, 0.85), 0.4)
+    silver = _surface(stage, "/World/materials/robot_silver", SILVER_COLOUR, 0.3)
     for prim in Usd.PrimRange(stage.GetPrimAtPath(ROBOT)):
-        if prim.IsA(UsdGeom.Cube) and "_tip_" in prim.GetParent().GetName():        # fingertip pad boxes
+        if prim.GetName().endswith("_collision") and "_tip_" in prim.GetParent().GetName():      # fingertip hulls
             UsdShade.MaterialBindingAPI.Apply(prim).Bind(pad, UsdShade.Tokens.weakerThanDescendants, "physics")
         if prim.IsInstance():           # link meshes are instances: their look is set from outside
-            look = white if prim.GetName() in WHITE_LINKS else dark
+            look = white if prim.GetName() in WHITE_LINKS else silver if prim.GetName().endswith("_camera") else dark
             UsdShade.MaterialBindingAPI.Apply(prim).Bind(look, UsdShade.Tokens.strongerThanDescendants)
 
 
 def _add_table(stage: Usd.Stage, scene: Scene):
-    """A wide slab whose top is the supporting plane."""
+    """Stand-in for a missing environment: a wide slab whose top is the supporting plane, and a lamp."""
     thickness = 0.05
     slab = UsdGeom.Cube.Define(stage, "/World/table")
     slab.AddTranslateOp().Set(Gf.Vec3d(0.3, -0.3, scene.table_z - thickness / 2))
     slab.AddScaleOp().Set(Gf.Vec3d(3.0, 3.0, thickness / 2))
     slab.CreateSizeAttr(2.0)
     UsdPhysics.CollisionAPI.Apply(slab.GetPrim())
-    binding = UsdShade.MaterialBindingAPI.Apply(slab.GetPrim())
-    binding.Bind(_surface(stage, "/World/materials/table", TABLE_COLOUR, 0.6))
-    binding.Bind(_friction(stage, "/World/materials/table_friction", 0.6, 0.5), UsdShade.Tokens.weakerThanDescendants, "physics")
-
-
-def _add_lights(stage: Usd.Stage):
+    UsdShade.MaterialBindingAPI.Apply(slab.GetPrim()).Bind(_surface(stage, "/World/materials/table", TABLE_COLOUR, 0.6))
     dome = UsdLux.DomeLight.Define(stage, "/World/lights/dome")
     dome.CreateIntensityAttr(500.0)
     ceiling = UsdLux.RectLight.Define(stage, "/World/lights/ceiling")
@@ -134,8 +125,23 @@ def _add_lights(stage: Usd.Stage):
     ceiling.AddTranslateOp().Set(Gf.Vec3d(0.3, -0.3, 2.0))        # faces down (-z) as defined
 
 
+def object_path(item: SceneObject) -> str:
+    return f"{OBJECTS}/{item.name}"
+
+
+def _add_object(stage: Usd.Stage, item: SceneObject):
+    """The object's simulator bundle as authored (rigid body, collision pieces, mass, friction), at its initial pose."""
+    prim = stage_utils.add_reference_to_stage(str(item.usd), object_path(item))
+    if not prim.HasAPI(UsdPhysics.RigidBodyAPI):
+        raise ValueError(f"{item.usd} is not a rigid body")
+    xform = UsdGeom.Xformable(prim)
+    xform.ClearXformOpOrder()
+    xform.AddTransformOp().Set(Gf.Matrix4d(*item.initial.T.flatten().tolist()))
+    add_labels(prim, labels=item.name)
+
+
 def build(station: YamStation, scene: Scene) -> Usd.Stage:
-    """A new stage with physics scene, robot, table and lights.  Nothing is simulating yet."""
+    """A new stage with physics scene, robot, environment and objects.  Nothing is simulating yet."""
     stage = stage_utils.create_new_stage()
     UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
     UsdGeom.SetStageMetersPerUnit(stage, 1.0)
@@ -145,9 +151,14 @@ def build(station: YamStation, scene: Scene) -> Usd.Stage:
     physx = PhysxSchema.PhysxSceneAPI.Apply(physics.GetPrim())
     physx.CreateSolverTypeAttr("TGS")
     physx.CreateEnableStabilizationAttr(False)
+    physx.CreateEnableCCDAttr(True)             # thin objects ask for it
     _add_robot(stage, station)
-    _add_table(stage, scene)
-    _add_lights(stage)
+    if scene.environment is None:
+        _add_table(stage, scene)
+    else:
+        stage_utils.add_reference_to_stage(str(scene.environment), "/World/environment")
+    for item in scene.objects:
+        _add_object(stage, item)
     return stage
 
 

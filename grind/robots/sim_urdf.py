@@ -9,9 +9,10 @@ four things are added or changed because a physics simulator needs them:
 * collision   - the vendor file has none.  Arm links collide with their visual mesh (importers take its convex
                 hull or decomposition).  The camera bodies get none: they touch nothing in a replay and their
                 hulls would only add contacts next to the fingers;
-* finger pads - each fingertip mesh is L-shaped and the two interleave, so their convex hulls would fill the
-                gap between the fingers.  Each finger instead gets one box whose face is flush with the mesh's
-                inner (gripping) face over the last 57 mm of the finger;
+* fingers     - each fingertip mesh is L-shaped and the two interleave, so their convex hulls would fill the
+                gap between the fingers.  Each finger instead collides with the convex hull of the part of its
+                mesh behind its inner (gripping) face over the last 57 mm of the finger; the hull's flat front
+                is that face.  The hull meshes are written next to the URDF;
 * mimic       - the real gripper is one mechanism driving both fingers; the vendor file has two independent
                 prismatic joints.  The second finger mimics the first;
 * limits      - the vendor effort/velocity limits are placeholders (1 and 1) that importers would enforce as
@@ -27,7 +28,6 @@ from pathlib import Path
 
 import numpy as np
 import trimesh
-from scipy.spatial.transform import Rotation
 
 from .urdf import Urdf
 
@@ -41,25 +41,22 @@ ARMS = ("left", "right")
 # 90 deg about z and moved 144.65 mm along z to the centre of the fingertip facets.  The fingers close along its y.
 FLANGE_T_TCP = np.array([[0.0, -1, 0, 0], [1, 0, 0, 0], [0, 0, 1, 0.14465], [0, 0, 0, 1]])
 
-PAD_THICKNESS = 0.008                  # m, along the closing direction
-PAD_SPAN = (-0.055, 0.002)             # m, extent along the finger (TCP z)
+PAD_SPAN = (-0.055, 0.002)             # m, extent of the gripping face along the finger (TCP z)
 REVOLUTE_LIMITS = dict(effort="40", velocity="6")        # N m, rad/s
 PRISMATIC_LIMITS = dict(effort="30", velocity="0.5")     # N, m/s
 
 
-def finger_pad(vendor: Urdf, arm: str, finger: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Collision box of one fingertip link: (centre xyz, rpy, size), in the link frame."""
+def finger_collision(vendor: Urdf, arm: str, finger: str) -> trimesh.Trimesh:
+    """Collision hull of one fingertip link, in the link frame: everything behind its gripping face."""
     poses = vendor.fk({})
     tcp, link = poses[f"{arm}_gripper"][0] @ FLANGE_T_TCP, poses[finger][0]
     link_T_tcp = np.linalg.inv(link) @ tcp
     points = trimesh.transform_points(vendor.meshes[finger].vertices, np.linalg.inv(link_T_tcp))   # in the TCP frame
     tip = points[(points[:, 2] > PAD_SPAN[0]) & (points[:, 2] < PAD_SPAN[1])]
     side = np.sign(np.median(points[:, 1]))                    # which side of the closing axis the finger is on
-    inner = tip[:, 1].max() if side < 0 else tip[:, 1].min()   # its gripping face
-    width = 2 * float(np.percentile(np.abs(tip[:, 0]), 90))
-    centre = link_T_tcp[:3, :3] @ [0.0, inner + side * PAD_THICKNESS / 2, np.mean(PAD_SPAN)] + link_T_tcp[:3, 3]
-    rpy = Rotation.from_matrix(link_T_tcp[:3, :3]).as_euler("xyz")
-    return centre, rpy, np.array([width, PAD_THICKNESS, PAD_SPAN[1] - PAD_SPAN[0]])
+    face = tip[:, 1].max() if side < 0 else tip[:, 1].min()    # its gripping face
+    hull = trimesh.Trimesh(points[side * (points[:, 1] - face) >= 0], process=False).convex_hull
+    return hull.apply_transform(link_T_tcp)
 
 
 def build_sim_urdf(out: Path | str = SIM_URDF, vendor_urdf: Path | str = VENDOR_URDF) -> Path:
@@ -79,10 +76,9 @@ def build_sim_urdf(out: Path | str = SIM_URDF, vendor_urdf: Path | str = VENDOR_
                     collision.append(copy.deepcopy(visual.find("origin")))
                 collision.append(copy.deepcopy(visual.find("geometry")))
         if name in fingers:
-            centre, rpy, size = finger_pad(vendor, fingers[name], name)
-            collision = ET.SubElement(link, "collision")
-            ET.SubElement(collision, "origin", xyz=" ".join(f"{v:.6f}" for v in centre), rpy=" ".join(f"{v:.6f}" for v in rpy))
-            ET.SubElement(ET.SubElement(collision, "geometry"), "box", size=" ".join(f"{v:.4f}" for v in size))
+            out.parent.mkdir(parents=True, exist_ok=True)
+            finger_collision(vendor, fingers[name], name).export(out.parent / f"{name}_collision.stl")
+            ET.SubElement(ET.SubElement(ET.SubElement(link, "collision"), "geometry"), "mesh", filename=f"{name}_collision.stl")
     for joint in robot.findall("joint"):
         limit = joint.find("limit")
         if limit is not None:
@@ -91,7 +87,6 @@ def build_sim_urdf(out: Path | str = SIM_URDF, vendor_urdf: Path | str = VENDOR_
         for arm in ARMS:
             if joint.get("name") == f"{arm}_joint8":
                 ET.SubElement(joint, "mimic", joint=f"{arm}_joint7", multiplier="1", offset="0")
-    out.parent.mkdir(parents=True, exist_ok=True)
     tree.write(out)
     return out
 

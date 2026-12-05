@@ -3,11 +3,11 @@
     python -m grind.sim.compare episodes/bimanual-yam/000826 runs/replay/000826
 
 Reads what `grind.sim.replay` wrote and adds to the same folder:
-    silhouette.json     robot mask of the simulated head camera against the SAM masks of the recording and
-                        against the calibration's own rendering of the recorded pose
-    side_by_side.mp4    recorded | simulated head camera
-    contact_sheet.jpg   recorded frames with the simulated robot outline (green) and the SAM outline (magenta),
-                        above the simulated frames
+    silhouette.json             robot mask of the simulated head camera against the SAM masks of the recording
+                                and against the calibration's own rendering of the recorded pose
+    side_by_side_<camera>.mp4   recorded | simulated, for the head and both wrist cameras
+    contact_sheet_<camera>.jpg  recorded frames above the simulated ones; on the head camera the recorded frames
+                                carry the simulated robot outline (green) and the SAM outline (magenta)
 """
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ from ..data.episode import Episode
 from ..robots.yam import ARMS, YamStation
 
 HEAD = "head_image"
+SHEET = 6          # frames on a contact sheet
 
 
 def _spread(x: np.ndarray) -> dict:
@@ -70,7 +71,8 @@ def decode(path: Path) -> list[np.ndarray]:
 
 def silhouettes(episode: Episode, run: Path, n: int = 40) -> tuple[dict, list[int]]:
     """Robot outline of the simulated head camera on `n` frames spread over the replay.  Returns the report and the frames."""
-    camera, station = head.load(head.OUT_DIR / episode.meta["uid"].replace("/", "-") / "head.json")
+    camera, _ = head.load(head.OUT_DIR / episode.meta["uid"].replace("/", "-") / "head.json")
+    station = YamStation(right_base_offset=np.load(run / "replay.npz")["right_base_offset"])     # as replayed
     packed = np.load(run / "head_mask.npz")
     h, w = packed["shape"]
     sam = load_masks(episode, HEAD)
@@ -96,29 +98,33 @@ def silhouettes(episode: Episode, run: Path, n: int = 40) -> tuple[dict, list[in
     return dict(frames=len(rows), **summary, per_frame=rows), frames.tolist()
 
 
-def side_by_side(episode: Episode, run: Path, real: list[np.ndarray], sim: list[np.ndarray]):
-    with av.open(str(run / "side_by_side.mp4"), "w") as container:
-        stream = container.add_stream("libx264", rate=episode.meta["fps"], options=dict(crf="18"))
+def side_by_side(path: Path, fps: int, real: list[np.ndarray], sim: list[np.ndarray]):
+    with av.open(str(path), "w") as container:
+        stream = container.add_stream("libx264", rate=fps, options=dict(crf="18"))
         stream.height, stream.width, stream.pix_fmt = real[0].shape[0], 2 * real[0].shape[1], "yuv420p"
         for a, b in zip(real, sim):
             container.mux(stream.encode(av.VideoFrame.from_ndarray(np.concatenate([a, b], axis=1), format="rgb24")))
         container.mux(stream.encode())
 
 
-def contact_sheet(episode: Episode, run: Path, real: list[np.ndarray], sim: list[np.ndarray], frames: list[int], n: int = 6):
+def robot_outlines(episode: Episode, run: Path, real: list[np.ndarray], frames: list[int]) -> dict[int, np.ndarray]:
+    """Recorded head frames with the simulated robot outline (green) and the SAM outline (magenta)."""
     packed = np.load(run / "head_mask.npz")
     h, w = packed["shape"]
     sam = load_masks(episode, HEAD)
-    top, bottom = [], []
-    for f in np.array(frames)[np.linspace(0, len(frames) - 1, n).round().astype(int)]:
-        image = real[f].copy()
-        image[boundary(head.clean_mask(sam[int(f)]))] = (255, 0, 255)
-        image[boundary(np.unpackbits(packed["masks"][f])[:h * w].reshape(h, w).astype(bool))] = (0, 255, 0)
-        cv2.putText(image, str(f), (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 0), 2)
-        top.append(image)
-        bottom.append(sim[f])
-    sheet = np.concatenate([np.concatenate(top, 1), np.concatenate(bottom, 1)], 0)
-    cv2.imwrite(str(run / "contact_sheet.jpg"), cv2.cvtColor(sheet, cv2.COLOR_RGB2BGR))
+    out = {}
+    for f in frames:
+        out[f] = real[f].copy()
+        out[f][boundary(head.clean_mask(sam[int(f)]))] = (255, 0, 255)
+        out[f][boundary(np.unpackbits(packed["masks"][f])[:h * w].reshape(h, w).astype(bool))] = (0, 255, 0)
+    return out
+
+
+def contact_sheet(path: Path, real: dict[int, np.ndarray], sim: list[np.ndarray]):
+    """Recorded frames (frame number -> image) above the simulated frames of the same numbers."""
+    top = [cv2.putText(image.copy(), str(f), (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 0), 2) for f, image in real.items()]
+    sheet = np.concatenate([np.concatenate(top, 1), np.concatenate([sim[f] for f in real], 1)], 0)
+    cv2.imwrite(str(path), cv2.cvtColor(sheet, cv2.COLOR_RGB2BGR))
 
 
 def main():
@@ -130,10 +136,15 @@ def main():
     report, frames = silhouettes(episode, args.run)
     (args.run / "silhouette.json").write_text(json.dumps(report, indent=1))
     print(json.dumps({k: v for k, v in report.items() if k != "per_frame"}, indent=1))
-    sim = decode(args.run / f"{HEAD}.mp4")
-    real = decode(episode.video(HEAD))[:len(sim)]
-    side_by_side(episode, args.run, real, sim)
-    contact_sheet(episode, args.run, real, sim, frames)
+    for camera in (HEAD, *(f"{arm}_image" for arm in ARMS)):
+        sim = decode(args.run / f"{camera}.mp4")
+        real = decode(episode.video(camera))[:len(sim)]
+        side_by_side(args.run / f"side_by_side_{camera}.mp4", episode.meta["fps"], real, sim)
+        if camera == HEAD:
+            shown = robot_outlines(episode, args.run, real, [frames[i] for i in np.linspace(0, len(frames) - 1, SHEET).round().astype(int)])
+        else:
+            shown = {int(f): real[int(f)] for f in np.linspace(0, len(sim) - 1, SHEET).round()}
+        contact_sheet(args.run / f"contact_sheet_{camera}.jpg", shown, sim)
 
 
 if __name__ == "__main__":
