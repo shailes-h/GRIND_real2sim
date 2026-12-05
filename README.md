@@ -19,6 +19,7 @@ The repository grows one tested step at a time. Each version below is tagged.
 | v0.6 | Metric scene layout: table plane, each object's size and pose at the first and last frame, fitted through the calibrated camera; object models as Blender sources under `scenes/` | `pytest`; object outlines within 0.5-1.2 px at the first frame |
 | v0.7 | Robot replay in Isaac Sim 6: both arms at the calibrated spacing follow the recorded motion; renders from the calibrated cameras | `pytest`; TCP within 0.03 mm rms of the recording, simulated outline within 0.15 px of the calibrated model |
 | v0.8 | Environments: table, floor, walls, nearby furniture and lights for each episode, built in Blender from the calibrated views and exported to USD; table and floor carry textures taken from the recording | `pytest`; table outline within 0.3 px of the top camera view (000826) |
+| v0.9 | Wrist camera refinement against static scene objects, with a held-out acceptance test; a correction is kept only when views are spread at least 20° and held-out outlines improve | `pytest`; 004248 left accepted (held-out object outline 9.6 → 2.1 px), other three cameras keep the finger calibration |
 
 ## Layout
 
