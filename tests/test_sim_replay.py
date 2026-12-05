@@ -32,3 +32,22 @@ def test_first_seconds_follow_the_recording(tmp_path):
 
 def test_a_failing_replay_exits_non_zero(tmp_path):
     assert replay(str(tmp_path / "no_such_episode"), "--out", str(tmp_path)).returncode != 0
+
+
+def test_physics_only_by_default_then_render_from_the_recorded_poses(tmp_path):
+    run = replay(str(EPISODE), "--out", str(tmp_path), "--seconds", "1", "--robot-only")
+    assert run.returncode == 0, run.stdout.decode()[-3000:]
+    assert not list(tmp_path.glob("*.mp4")) and not json.loads((tmp_path / "tracking.json").read_text())["rendered"]
+    run = subprocess.run([os.environ["GRIND_ISAACSIM6_PYTHON"], "-m", "grind.sim.render", str(tmp_path), "--spp", "4"], cwd=ROOT,
+                         env=dict(os.environ, OMNI_KIT_ACCEPT_EULA="YES"), capture_output=True)
+    assert run.returncode == 0, run.stdout.decode()[-3000:]
+    frames = json.loads((tmp_path / "tracking.json").read_text())["frames"]
+    assert json.loads((tmp_path / "tracking.json").read_text())["rendered"]
+    assert json.loads((tmp_path / "render.json").read_text())["frames"] == frames
+    import av
+    import numpy as np
+    for camera in ("head_image", "left_image", "right_image"):
+        images = [f.to_ndarray(format="rgb24") for f in av.open(str(tmp_path / f"{camera}.mp4")).decode(video=0)]
+        assert len(images) == frames and all(image.mean() > 20 for image in images)      # none left black
+    masks = np.load(tmp_path / "head_mask.npz")
+    assert len(masks["masks"]) == frames and np.unpackbits(masks["masks"], axis=1).sum(1).min() > 1000

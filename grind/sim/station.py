@@ -94,6 +94,14 @@ def _add_robot(stage: Usd.Stage, station: YamStation):
     position = Gf.Vec3f(weld.GetLocalPos0Attr().Get()) + Gf.Vec3f(*station.right_base_offset.tolist())
     weld.GetLocalPos0Attr().Set(position)
     link_prim(stage, "right_base").GetAttribute("xformOp:translate").Set(Gf.Vec3d(position))
+    if station.right_base_yaw:          # and its turn about the vertical through it (`YamStation.right_base_yaw`)
+        half = 0.5 * station.right_base_yaw
+        turn = Gf.Quatf(float(np.cos(half)), 0.0, 0.0, float(np.sin(half)))
+        weld.GetLocalRot0Attr().Set(turn * Gf.Quatf(weld.GetLocalRot0Attr().Get()))
+        orient = link_prim(stage, "right_base").GetAttribute("xformOp:orient")
+        if orient and orient.Get() is not None:       # the visual pose until physics takes over from the weld
+            old = orient.Get()
+            orient.Set(type(old)(Gf.Quatd(turn) * Gf.Quatd(old)))
 
     for name, joint in station.urdf.joints.items():
         if joint.type == "revolute":

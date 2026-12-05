@@ -1,0 +1,378 @@
+{
+ "name": "bimanual_yam",
+ "derived_from": [
+  "bimanual-yam/000826",
+  "bimanual-yam/004248"
+ ],
+ "head": {
+  "camera": {
+   "width": 640,
+   "height": 480,
+   "fx": 610.516273759483,
+   "fy": 610.516273759483,
+   "cx": 319.5,
+   "cy": 239.5,
+   "k1": 0.0,
+   "T_station_cam": [
+    [
+     -0.07051743831670752,
+     -0.9088690941344029,
+     0.41107695218846785,
+     0.03564828684314922
+    ],
+    [
+     -0.9973668505967552,
+     0.05724711897999814,
+     -0.04452114889802783,
+     -0.18344949489477408
+    ],
+    [
+     0.016930925076905162,
+     -0.4131340425283306,
+     -0.9105128262030362,
+     0.8655236968927531
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ]
+  },
+  "per_episode": {
+   "bimanual-yam/000826": {
+    "fx": 582.42,
+    "rotation_from_reference_deg": 4.209,
+    "position": [
+     0.0325,
+     -0.1837,
+     0.8753
+    ],
+    "camera": {
+     "width": 640,
+     "height": 480,
+     "fx": 582.4246578967359,
+     "fy": 582.4246578967359,
+     "cx": 319.5,
+     "cy": 239.5,
+     "k1": 0.0,
+     "T_station_cam": [
+      [
+       -0.003321549273884617,
+       -0.9220291207399856,
+       0.3871062745782741,
+       0.032484471550884075
+      ],
+      [
+       -0.999973457481407,
+       0.0005522126786695153,
+       -0.007264942796625927,
+       -0.18365737110011715
+      ],
+      [
+       0.00648472382618465,
+       -0.38712013066825457,
+       -0.922006481966527,
+       0.8752502529635056
+      ],
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     ]
+    }
+   },
+   "bimanual-yam/004248": {
+    "fx": 639.96,
+    "rotation_from_reference_deg": 4.209,
+    "position": [
+     0.0388,
+     -0.1832,
+     0.8558
+    ],
+    "camera": {
+     "width": 640,
+     "height": 480,
+     "fx": 639.9628097326358,
+     "fy": 639.9628097326358,
+     "cx": 319.5,
+     "cy": 239.5,
+     "k1": 0.0,
+     "T_station_cam": [
+      [
+       -0.13765042842549344,
+       -0.8912247959896386,
+       0.4321697844221703,
+       0.03881210213541436
+      ],
+      [
+       -0.9901542027923488,
+       0.11261044384863145,
+       -0.08314771571644168,
+       -0.183241618689431
+      ],
+      [
+       0.02543647473464223,
+       -0.43936004705644455,
+       -0.8979508532228436,
+       0.8557971408220005
+      ],
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     ]
+    }
+   }
+  }
+ },
+ "station": {
+  "right_base_offset": [
+   -0.0004901155684978301,
+   0.17266383863355428,
+   -0.005897403626577949
+  ],
+  "right_base_yaw": 0.0,
+  "per_episode": {
+   "bimanual-yam/000826": [
+    0.0038,
+    0.1799,
+    -0.0025
+   ],
+   "bimanual-yam/004248": [
+    -0.0048,
+    0.1654,
+    -0.0093
+   ]
+  }
+ },
+ "wrist": {
+  "left": {
+   "correction": {
+    "rotation_deg": [
+     1.003,
+     -0.736,
+     -0.053
+    ],
+    "shift_mm": [
+     0.23,
+     1.21,
+     -0.24
+    ],
+    "focal_px": 367.2,
+    "image_delay_frames": 1.27
+   },
+   "per_episode": {
+    "bimanual-yam/000826": {
+     "rotation_deg": [
+      0.605,
+      -0.884,
+      -0.046
+     ],
+     "shift_mm": [
+      -0.02,
+      1.48,
+      -1.23
+     ],
+     "focal_px": 373.19,
+     "image_delay_frames": 1.27
+    },
+    "bimanual-yam/004248": {
+     "rotation_deg": [
+      1.401,
+      -0.587,
+      -0.06
+     ],
+     "shift_mm": [
+      0.48,
+      0.94,
+      0.74
+     ],
+     "focal_px": 361.31,
+     "image_delay_frames": 0.0
+    }
+   },
+   "refined_on_objects_in": [
+    "bimanual-yam/004248"
+   ],
+   "intrinsics": {
+    "width": 640,
+    "height": 480,
+    "fx": 367.2,
+    "fy": 367.2,
+    "cx": 319.5,
+    "cy": 239.5,
+    "k1": 0.0
+   }
+  },
+  "right": {
+   "correction": {
+    "rotation_deg": [
+     1.068,
+     -0.444,
+     0.455
+    ],
+    "shift_mm": [
+     0.53,
+     1.38,
+     -0.02
+    ],
+    "focal_px": 375.42,
+    "image_delay_frames": 1.06
+   },
+   "per_episode": {
+    "bimanual-yam/000826": {
+     "rotation_deg": [
+      0.594,
+      0.333,
+      0.349
+     ],
+     "shift_mm": [
+      -0.6,
+      -0.34,
+      -0.63
+     ],
+     "focal_px": 388.05,
+     "image_delay_frames": 1.06
+    },
+    "bimanual-yam/004248": {
+     "rotation_deg": [
+      1.543,
+      -1.221,
+      0.561
+     ],
+     "shift_mm": [
+      1.67,
+      3.09,
+      0.59
+     ],
+     "focal_px": 363.21,
+     "image_delay_frames": 0.0
+    }
+   },
+   "refined_on_objects_in": [],
+   "intrinsics": {
+    "width": 640,
+    "height": 480,
+    "fx": 375.42,
+    "fy": 375.42,
+    "cx": 319.5,
+    "cy": 239.5,
+    "k1": 0.0
+   }
+  }
+ },
+ "arm": {
+  "left": {
+   "joint_offset_deg": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "sag_deg_per_nm": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "accepted_in_episodes": [
+    null,
+    null
+   ],
+   "note": "no arm model was accepted on held-out evidence in any episode: none applied"
+  },
+  "right": {
+   "joint_offset_deg": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "sag_deg_per_nm": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "accepted_in_episodes": [
+    null,
+    null
+   ],
+   "note": "no arm model was accepted on held-out evidence in any episode: none applied"
+  }
+ },
+ "gripper": {
+  "clamp_force_n": 50.0,
+  "finger_stiffness_n_per_m": 37469.53125,
+  "finger_damping_n_s_per_m": 9367.3828125,
+  "finger_max_force_n": 100.0,
+  "squeeze_depth_m": 0.01
+ },
+ "pad_friction": {
+  "static": 1.0,
+  "dynamic": 0.8
+ },
+ "servo": {
+  "real_kp": [
+   80.0,
+   80.0,
+   80.0,
+   10.0,
+   10.0,
+   10.0
+  ],
+  "real_kd": [
+   5.0,
+   5.0,
+   5.0,
+   1.5,
+   1.5,
+   1.5
+  ],
+  "arm_stiffness": 100000.0,
+  "arm_damping": 1000.0,
+  "arm_max_effort": [
+   28.0,
+   28.0,
+   28.0,
+   10.0,
+   10.0,
+   10.0
+  ],
+  "arm_max_speed": [
+   10.0,
+   10.0,
+   10.0,
+   30.0,
+   30.0,
+   30.0
+  ]
+ },
+ "physics_note": "gripper, pad friction and servo values are the vendor / simulation constants of grind.sim.control; no episode measures them, so both episodes agree by construction",
+ "disagreements": [
+  "head camera rotation: episodes differ by 8.42 deg (> 1.0 deg)",
+  "head camera position: episodes differ by 19.5 mm (> 10.0 mm)",
+  "head camera focal: episodes differ by 0.0941 (relative) (> 0.03 (relative)) - focal and camera distance trade off in the silhouette fit",
+  "right base offset: episodes differ by 14.5 mm (> 5.0 mm)",
+  "left wrist focal: episodes differ by 0.0323 (relative) (> 0.03 (relative))",
+  "left wrist image delay: episodes differ by 1.27 frames (> 0.5 frames) - the delay is only measured where scene matches are usable",
+  "right wrist mount rotation: episodes differ by 1.55 deg (> 1.0 deg)",
+  "right wrist mount shift: episodes differ by 3.43 mm (> 2.0 mm)",
+  "right wrist focal: episodes differ by 0.0661 (relative) (> 0.03 (relative))",
+  "right wrist image delay: episodes differ by 1.06 frames (> 0.5 frames) - the delay is only measured where scene matches are usable"
+ ]
+}

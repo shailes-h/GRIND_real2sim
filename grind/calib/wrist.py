@@ -11,7 +11,10 @@ Starts from the station model (`{arm}_camera` link, D405 at 640x480) and correct
 
 Both are in pixels and are minimised together; a third of each is held out for the reported residuals.
 
-    python -m grind.calib.wrist episodes/bimanual-yam/000826
+    python -m grind.calib.wrist episodes/bimanual-yam/000826 [--full]
+
+Default (reference fit): start from the reference mount of `grind.robots.reference` and fit a small delta with a
+prior toward it (`DELTA_SIGMA`), one short Nelder-Mead.  `--full` fits from the station model (CAD mount).
 """
 from __future__ import annotations
 
@@ -25,6 +28,7 @@ import numpy as np
 from scipy.optimize import minimize
 
 from ..data.episode import Episode
+from ..robots import reference as reference_lib
 from ..robots.yam import ARMS, YamStation
 from .camera import Camera
 from .head import MAX_SPEED, OUT_DIR
@@ -39,6 +43,10 @@ FINGER_TRUNCATE_PX = 10.0
 MATCH_TRUNCATE_PX = 5.0
 MIN_AGREEING = 0.3             # share of matches within MATCH_TRUNCATE_PX under the station model to trust the scene
 FINGER_ROWS = 330              # image rows below this are fingers: not searched for scene features
+# Reference fit: expected spread of a station's mount around the reference (rotation rad, shift m, log focal) and
+# the loss that one sigma costs.  The delay has its own weak prior (below) toward the reference delay.
+DELTA_SIGMA = np.array([0.01, 0.01, 0.01, 0.002, 0.002, 0.002, 0.03])
+PRIOR_WEIGHT = 0.1
 
 
 @dataclass
@@ -159,19 +167,24 @@ def scene_is_usable(ev: Evidence, station: YamStation) -> bool:
     return float((epipolar_px(ev, station, np.zeros(8), np.arange(len(ev.pairs))) < MATCH_TRUNCATE_PX).mean()) > MIN_AGREEING
 
 
-def solve(ev: Evidence, station: YamStation, use_scene: bool, log=print) -> np.ndarray:
+def solve(ev: Evidence, station: YamStation, use_scene: bool, log=print, reference: np.ndarray | None = None) -> np.ndarray:
+    """Full fit from the station model, or (`reference`: a correction vector) a small delta from the reference."""
     fingers, matches = ev.split(held_out=False)
 
     def loss(p):
         total = np.minimum(finger_outline_px(ev, p, fingers, FINGER_TRUNCATE_PX), FINGER_TRUNCATE_PX).mean()
         if use_scene:
             total += np.minimum(epipolar_px(ev, station, p, matches), MATCH_TRUNCATE_PX).mean()
+        if reference is not None:
+            return total + PRIOR_WEIGHT * (((p[:7] - reference[:7]) / DELTA_SIGMA) ** 2).sum() \
+                + PRIOR_WEIGHT * ((p[7] - reference[7]) / 3.0) ** 2
         return total + ((p[3:6] / MOUNT_SIGMA_M) ** 2).sum() * 0.1 + (p[7] / 3.0) ** 2 * 0.1
 
     n = 8 if use_scene else 7                    # without scene matches nothing measures the delay
-    p = np.zeros(8)
-    for round_ in range(3):
-        simplex = np.vstack([p[:n], p[:n] + np.diag(STEP[:n] / 2 ** round_)])
+    p = np.zeros(8) if reference is None else np.asarray(reference, float).copy()
+    rounds, step = (3, STEP) if reference is None else (2, STEP / 2)
+    for round_ in range(rounds):
+        simplex = np.vstack([p[:n], p[:n] + np.diag(step[:n] / 2 ** round_)])
         r = minimize(lambda q: loss(np.concatenate([q, p[n:]])), p[:n], method="Nelder-Mead",
                      options=dict(initial_simplex=simplex, xatol=1e-5, fatol=1e-4, maxfev=1500))
         p[:n] = r.x
@@ -197,11 +210,14 @@ def residuals(ev: Evidence, station: YamStation, p: np.ndarray, use_scene: bool)
     return out
 
 
-def calibrate_arm(episode: Episode, station: YamStation, arm: str, log=print) -> tuple[dict, Evidence, np.ndarray]:
+def calibrate_arm(episode: Episode, station: YamStation, arm: str, log=print,
+                  reference: dict | None = None) -> tuple[dict, Evidence, np.ndarray]:
+    """`reference`: a `grind.robots.reference` record to fit a small delta from; None: the full fit."""
     ev = gather(episode, station, arm)
     use_scene = scene_is_usable(ev, station)
     log(f"{arm}: {len(ev.finger_frames)} finger frames, {len(ev.pairs)} scene matches ({'used' if use_scene else 'not used'})")
-    p = solve(ev, station, use_scene, log)
+    start = None if reference is None else reference_lib.wrist_vector(reference, arm)
+    p = solve(ev, station, use_scene, log, reference=start)
     cam = camera_in_model_frame(p, ev.shape)
     flange_T_model = np.linalg.inv(station.link_poses(np.zeros(14))[f"{arm}_gripper"][0]) @ \
         station.link_poses(np.zeros(14))[f"{arm}_camera"][0]
@@ -210,7 +226,10 @@ def calibrate_arm(episode: Episode, station: YamStation, arm: str, log=print) ->
         T_gripper_cam=(flange_T_model @ mount(p)).tolist(),          # optical frame in the `{arm}_gripper` (flange) frame
         correction=dict(rotation_deg=np.degrees(p[:3]).round(3).tolist(), shift_mm=(p[3:6] * 1000).round(2).tolist(),
                         focal_px=round(cam.fx, 2), image_delay_frames=round(float(p[7]), 2)),
-        station_model=residuals(ev, station, np.zeros(8), use_scene), calibrated=residuals(ev, station, p, use_scene))
+        station_model=residuals(ev, station, np.zeros(8), use_scene), calibrated=residuals(ev, station, p, use_scene),
+        method="full" if reference is None else "reference")
+    if start is not None:
+        record["reference_model"] = residuals(ev, station, start, use_scene)
     return record, ev, p
 
 
@@ -245,7 +264,10 @@ def overlay(episode: Episode, ev: Evidence, p: np.ndarray, path: Path, n: int = 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("episodes", nargs="+", type=Path)
+    ap.add_argument("--full", action="store_true", help="full fit from the station model instead of a delta from the reference")
+    ap.add_argument("--reference", type=Path, default=None, help="reference file (default: the tracked bimanual YAM one)")
     args = ap.parse_args()
+    reference = None if args.full else reference_lib.load(args.reference)
     station = YamStation()
     for folder in args.episodes:
         episode = Episode(folder)
@@ -253,7 +275,7 @@ def main():
         out.mkdir(parents=True, exist_ok=True)
         record = {}
         for arm in ARMS:
-            record[arm], ev, p = calibrate_arm(episode, station, arm)
+            record[arm], ev, p = calibrate_arm(episode, station, arm, reference=reference)
             overlay(episode, ev, p, out / f"wrist_overlay_{arm}.jpg")
             print(arm, json.dumps({k: record[arm][k] for k in ("correction", "station_model", "calibrated")}, indent=1))
         (out / "wrist.json").write_text(json.dumps(record, indent=1))

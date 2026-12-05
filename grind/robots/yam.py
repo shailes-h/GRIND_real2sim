@@ -2,7 +2,8 @@
 
 Station frame = `left_base`, the root of the station URDF (x forward, y to the left arm's left, z up).  The
 station model puts the right arm base at y = -0.61 m; recorded rigs mount the arms at other spacings, which
-`right_base_offset` (measured by `grind.calib.head`) corrects.
+`right_base_offset` (measured by `grind.calib.head`) corrects, together with a small turn of the right arm about the
+vertical through its base (`right_base_yaw`).
 
 The dataset state/action vector has 14 values: per arm six joint angles in radians followed by the gripper
 opening in [0, 1] (1 = open), left arm first.
@@ -23,9 +24,10 @@ TOP_CAMERA_LINK = "top_camera"        # optical frame of the head camera in the 
 
 
 class YamStation:
-    def __init__(self, urdf_path: Path | str | None = None, right_base_offset=(0.0, 0.0, 0.0)):
+    def __init__(self, urdf_path: Path | str | None = None, right_base_offset=(0.0, 0.0, 0.0), right_base_yaw: float = 0.0):
         self.urdf = Urdf(urdf_path or ensure_sim_urdf())
         self.right_base_offset = np.asarray(right_base_offset, float)   # m, added to the model's right arm position
+        self.right_base_yaw = float(right_base_yaw)                     # rad, turn of the right arm about its base's z
         # the gripper is one mechanism: joint7 drives a finger, joint8 mirrors it through the URDF mimic tag
         self.finger_stroke = self.urdf.joints["left_joint7"].upper
 
@@ -44,10 +46,25 @@ class YamStation:
     def link_poses(self, state: np.ndarray) -> dict[str, np.ndarray]:
         """Link name -> (T, 4, 4) poses in the station frame."""
         poses = self.urdf.fk(self.joint_values(state))
+        turn = self.right_base_turn()
         for link, T in poses.items():
             if link.startswith("right_"):
-                T[:, :3, 3] += self.right_base_offset
+                poses[link] = turn @ T
         return poses
+
+    @cached_property
+    def right_base_origin(self) -> np.ndarray:
+        """Position of the right arm base in the station model (before any offset)."""
+        return self.urdf.fk(self.joint_values(np.zeros(STATE_DIM)))["right_base"][0, :3, 3]
+
+    def right_base_turn(self) -> np.ndarray:
+        """4x4 station-frame transform applied to every right-arm link: yaw about the model's right base, then offset."""
+        origin = self.right_base_origin
+        c, s = np.cos(self.right_base_yaw), np.sin(self.right_base_yaw)
+        D = np.eye(4)
+        D[:3, :3] = [[c, -s, 0], [s, c, 0], [0, 0, 1]]
+        D[:3, 3] = origin - D[:3, :3] @ origin + self.right_base_offset
+        return D
 
     def tcp_poses(self, state: np.ndarray) -> dict[str, np.ndarray]:
         """Arm name -> (T, 4, 4) tool-centre poses in the station frame."""

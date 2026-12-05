@@ -46,17 +46,18 @@ class Renderer:
     """Path-traced colour images of several cameras and the robot mask of one of them."""
 
     def __init__(self, cameras: dict[str, tuple[str, Camera]], mask_camera: str, measured_light: bool,
-                 shading: dict[str, np.ndarray]):
+                 shading: dict[str, np.ndarray], samples: int = SAMPLES_PER_FRAME):
         """`cameras`: name -> (camera prim path, Camera).
 
         `measured_light`: the stage's lights were fitted to the recording for a linear camera response, so the
         renderer's filmic curve and auto exposure are switched off.
         `shading`: camera name -> (H, W, 3) gain applied to that camera's image in linear light (lens shading).
+        `samples`: path-traced samples per pixel; the render time is about proportional to it.
         """
         settings = carb.settings.get_settings()
         settings.set("/rtx/rendermode", "PathTracing")
-        settings.set("/rtx/pathtracing/spp", SAMPLES_PER_FRAME)
-        settings.set("/rtx/pathtracing/totalSpp", SAMPLES_PER_FRAME)
+        settings.set("/rtx/pathtracing/spp", samples)
+        settings.set("/rtx/pathtracing/totalSpp", samples)
         settings.set("/rtx/pathtracing/optixDenoiser/enabled", True)
         if measured_light:
             settings.set("/rtx/post/tonemap/op", 1)

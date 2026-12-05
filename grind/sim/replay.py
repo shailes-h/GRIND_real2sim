@@ -1,14 +1,19 @@
 """Replay a recorded episode in its simulated scene and record what the robot and the objects did.
 
-    $GRIND_ISAACSIM6_PYTHON -m grind.sim.replay episodes/bimanual-yam/000826 --out runs/replay/000826
+    $GRIND_ISAACSIM6_PYTHON -m grind.sim.replay episodes/bimanual-yam/000826 --out runs/replay/000826 [--render]
+
+Physics only by default (about a minute and a half); a replay worth looking at is rendered afterwards with
+`grind.sim.render runs/replay/000826`, or at once with --render.
 
 Writes to --out:
     replay.npz      per physics step: time, joint positions and targets, tool-centre poses, object poses; the
                     step of each frame
     tracking.json   simulated against recorded robot motion (see `grind.sim.compare.tracking`)
     scores.json     simulated against real object outcome (see `grind.sim.score`)
+and, once rendered (`grind.sim.playback`):
     <camera>.mp4    the replay seen by the calibrated head and wrist cameras, one image per recorded frame
     head_mask.npz   robot mask of every head image (bit-packed)
+    render.json     render timings
 
 Needs the head and wrist calibration of the episode (`grind.calib.head`, `grind.calib.wrist`) and, unless
 --robot-only, its scene layout (`grind.scene.layout`).  Joint states are corrected by the arm calibration
@@ -28,16 +33,16 @@ parser.add_argument("--corrections", type=Path, help="replay.json with correctio
 parser.add_argument("--servo", choices=("impedance", "stiff"), default="impedance", help="how the arms follow the recording (see grind.sim.control)")
 parser.add_argument("--robot-only", action="store_true", help="no scene: the robot alone over a plane it never touches")
 parser.add_argument("--seconds", type=float, default=None, help="replay only this much of the recording")
-parser.add_argument("--no-render", action="store_true", help="physics only: no videos, no mask")
+parser.add_argument("--render", action="store_true", help="render the videos and masks once the physics has run")
+parser.add_argument("--no-render", action="store_true", help="physics only (the default; kept for old command lines)")
 parser.add_argument("--gui", action="store_true", help="open the Isaac Sim window and watch the replay in real time (no videos); the window stays open afterwards")
 args = parser.parse_args()
-args.no_render = args.no_render or args.gui
+args.no_render = args.no_render or args.gui or not args.render
 
 from isaacsim import SimulationApp
 
 app = SimulationApp({"headless": not args.gui})
 
-import av
 import carb
 import isaacsim.core.experimental.utils.app as app_utils
 import numpy as np
@@ -47,20 +52,18 @@ from scipy.spatial.transform import Rotation
 
 from grind.calib import arm as arm_calibration
 from grind.calib import head
-from grind.calib.wrist import mounted_camera
 from grind.data.episode import Episode
 from grind.robots.sim_urdf import ARMS, FLANGE_T_TCP
 from grind.robots.yam import YamStation
+from grind.scene.spec import ROOT
 from grind.sim import station as sim_station
-from grind.sim.cameras import Renderer, add_camera
+from grind.sim import playback
 from grind.sim.compare import tracking
 from grind.sim.control import PHYSICS_DT, Reference
 from grind.sim.scene import Scene
 from grind.sim.score import score, table
 
-HEAD = "head_image"
 GUI_EVERY = 8               # physics steps per window redraw
-FREE_PLANE_Z = -0.02        # m; below everything the recorded robots reach
 
 
 def poses(prims: RigidPrim) -> np.ndarray:
@@ -72,18 +75,10 @@ def poses(prims: RigidPrim) -> np.ndarray:
     return T
 
 
-class Video:
-    def __init__(self, path: Path, fps: int, width: int, height: int):
-        self.container = av.open(str(path), "w")
-        self.stream = self.container.add_stream("libx264", rate=fps, options=dict(crf="16", preset="medium"))
-        self.stream.width, self.stream.height, self.stream.pix_fmt = width, height, "yuv420p"
-
-    def write(self, image: np.ndarray):
-        self.container.mux(self.stream.encode(av.VideoFrame.from_ndarray(image, format="rgb24")))
-
-    def close(self):
-        self.container.mux(self.stream.encode())
-        self.container.close()
+def repo_path(path: Path) -> str:
+    """`path` relative to the repository when it is inside it."""
+    path = path.resolve()
+    return str(path.relative_to(ROOT.resolve())) if path.is_relative_to(ROOT.resolve()) else str(path)
 
 
 def main():
@@ -103,15 +98,9 @@ def main():
     n_steps = int(reference.frame_step[n_frames - 1])
     args.out.mkdir(parents=True, exist_ok=True)
 
-    scene = Scene(FREE_PLANE_Z) if args.robot_only else Scene.load(uid, corrections.get("objects"))
+    scene = Scene(playback.FREE_PLANE_Z) if args.robot_only else Scene.load(uid, corrections.get("objects"))
     stage = sim_station.build(station, scene)
-    cameras = {HEAD: ("/World/head_camera", head_camera)}
-    if not args.no_render:
-        wrist = json.loads((calib / "wrist.json").read_text())
-        for arm in ARMS:        # wrist cameras are children of the flange link and ride with it
-            cameras[f"{arm}_image"] = (f"{sim_station.link_prim(stage, f'{arm}_gripper').GetPath()}/wrist_camera", mounted_camera(wrist, arm))
-        for path, camera in cameras.values():
-            add_camera(stage, path, camera)
+    cameras = None if args.no_render else playback.add_cameras(stage, head_camera, json.loads((calib / "wrist.json").read_text()))
 
     SimulationManager.setup_simulation(dt=PHYSICS_DT, device="cpu")
     SimulationManager.enable_fabric(False)          # link poses go to USD, where the renderer and the cameras read them
@@ -122,6 +111,8 @@ def main():
     robot, driven = sim_station.articulation(reference.joints, args.servo)
     names = list(robot.dof_names)
     flanges = RigidPrim([str(sim_station.link_prim(stage, f"{arm}_gripper").GetPath()) for arm in ARMS])
+    link_paths = robot.link_paths[0]    # their poses are read from USD: a rigid-prim view of all links breaks the articulation's
+    link_prims = [stage.GetPrimAtPath(path) for path in link_paths]
     objects = RigidPrim([sim_station.object_path(item) for item in scene.objects]) if scene.objects else None
 
     start = np.zeros(len(names), np.float32)
@@ -133,11 +124,7 @@ def main():
     max_effort = robot.get_dof_max_efforts().numpy()[0].copy()
     feed_forward = np.zeros(len(names), np.float32)
 
-    shading = {HEAD: np.load(scene.head_shading)} if scene.head_shading else {}
-    renderer = None if args.no_render else Renderer(cameras, HEAD, scene.environment is not None, shading)
-    videos = {} if args.no_render else {name: Video(args.out / f"{name}.mp4", episode.meta["fps"], camera.width, camera.height)
-                                        for name, (_, camera) in cameras.items()}
-    masks = []
+    link_poses = np.zeros((n_frames, len(link_paths), 4, 4))
     q = np.zeros((n_steps + 1, len(names)))
     tcp = np.zeros((n_steps + 1, len(ARMS), 4, 4))
     object_poses = np.zeros((n_steps + 1, len(scene.objects), 4, 4))
@@ -163,28 +150,20 @@ def main():
         tcp[step] = poses(flanges) @ FLANGE_T_TCP
         if objects:
             object_poses[step] = poses(objects)
-        if step == reference.frame_step[frame]:
-            if renderer is not None:
-                images, mask = renderer.capture()
-                for name, image in images.items():
-                    videos[name].write(image)
-                masks.append(mask)
+        while frame < n_frames and step == reference.frame_step[frame]:
+            link_poses[frame] = playback.world_poses(link_prims)
             frame += 1
     seconds = time.time() - started
-    for video in videos.values():
-        video.close()
-    if masks:
-        np.savez_compressed(args.out / "head_mask.npz", shape=np.array(masks[0].shape),
-                            masks=np.packbits(np.array(masks).reshape(len(masks), -1), axis=1))
 
     steps = reference.frame_step[:n_frames]
     np.savez_compressed(
         args.out / "replay.npz", dt=PHYSICS_DT, time=np.arange(n_steps + 1) * PHYSICS_DT, frame_step=steps,
         dof_names=np.array(names), q=q, joints=np.array(reference.joints), q_target=reference.position[:n_steps + 1],
         arms=np.array(ARMS), tcp=tcp, blocked=reference.blocked[:n_frames], right_base_offset=station.right_base_offset,
-        table_z=scene.table_z, objects=np.array([item.name for item in scene.objects]), object_poses=object_poses)
+        table_z=scene.table_z, link_paths=np.array(link_paths), link_poses=link_poses, objects=np.array([item.name for item in scene.objects]), object_poses=object_poses)
     run = dict(episode=uid, servo=args.servo, arm_calibration=arm_file.exists(), frames=n_frames, physics_steps=n_steps, simulated_s=round(n_steps * PHYSICS_DT, 2),
-               wall_s=round(seconds, 1), rendered=not args.no_render)
+               wall_s=round(seconds, 1), rendered=not args.no_render, robot_only=args.robot_only, seconds=args.seconds,
+               corrections_file=repo_path(args.corrections) if args.corrections else None)
     report = dict(**run, **tracking(args.out / "replay.npz", state, station))
     (args.out / "tracking.json").write_text(json.dumps(report, indent=1))
     print(json.dumps(report, indent=1))
@@ -194,6 +173,9 @@ def main():
                        reference.blocked[:n_frames], ARMS)
         (args.out / "scores.json").write_text(json.dumps(dict(**run, corrections=corrections, objects=scores), indent=1))
         print(table(scores))
+    if not args.no_render:
+        app_utils.stop()
+        print(json.dumps(playback.render(args.out, stage, cameras, scene, episode.meta["fps"])))
 
 
 if __name__ == "__main__":
