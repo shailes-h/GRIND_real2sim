@@ -26,16 +26,17 @@ def test_motion_passes_through_the_recording_and_rests_in_pauses():
     t = np.concatenate([np.arange(5) / 30, 1.5 + np.arange(5) / 30])        # two chunks, a pause between them
     values = np.stack([np.linspace(0.0, 0.9, 10), np.cos(np.arange(10.0))], axis=1)
     steps = control.frame_steps(t)
-    position, velocity = control.motion(steps, values)
+    position, velocity, acceleration = control.motion(steps, values)
     assert len(position) == steps[-1] + 1
     np.testing.assert_allclose(position[steps], values, atol=1e-12)
     np.testing.assert_allclose(position[:steps[0] + 1], np.tile(values[0], (steps[0] + 1, 1)), atol=1e-12)   # lead-in
     rest = slice(steps[4] + round(control.SETTLE_S / DT), steps[5] + 1)
     np.testing.assert_allclose(position[rest], np.tile(values[5], (rest.stop - rest.start, 1)), atol=1e-12)
-    np.testing.assert_allclose(velocity[rest], 0.0, atol=1e-9)
+    np.testing.assert_allclose(velocity[rest][1:], 0.0, atol=1e-9)
     assert (np.diff(position[:, 0]) >= -1e-12).all()                         # monotone data: no overshoot
-    travelled = np.cumsum((velocity[1:] + velocity[:-1]) / 2 * DT, axis=0)                  # velocity is the derivative
-    np.testing.assert_allclose(travelled, position[1:] - position[0], atol=5e-3)
+    # stepping velocity first and position second lands on every position
+    np.testing.assert_allclose(np.cumsum(acceleration, axis=0) * DT, velocity, atol=1e-9)
+    np.testing.assert_allclose(position[0] + np.cumsum(velocity, axis=0) * DT, position, atol=1e-12)
 
 
 def test_a_lagging_free_gripper_is_not_blocked_but_a_held_object_is():

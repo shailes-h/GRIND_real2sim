@@ -7,9 +7,16 @@ to go).  The real controller is a soft PD loop (kp 80 / 10 N m/rad) with gravity
 the real arm lags its command by about three control steps and settles 0.3-2 deg away from it; reproducing that
 from the action needs the real friction, motor dynamics and controller timing, none of which are recorded
 (tried: the action through the vendor gains ends 14-17 mm rms from the recorded tool position).  The state
-already contains all of it.  So the simulated arm is a stiff servo on the measured motion with velocity
-feed-forward, limited by the real motors' torque range, and gravity is switched off on the robot links (the
-real controller compensates it).
+already contains all of it.  Two servos can follow it (`SERVOS`):
+
+  impedance   the real controller's gains about the recorded state, plus the torque that the recorded motion
+              itself needs (inverse dynamics of the simulated arm, applied as feed-forward).  In free space the
+              feed-forward alone produces the motion; where the scene is a few millimetres off, the arm yields
+              and pushes with the real stiffness (80 N m/rad at the shoulder is about 0.3 N per mm at the tool).
+  stiff       a stiff position servo whose torque is capped, joint by joint and frame by frame, at what the
+              real controller applied.  Kept for comparison: inside the cap it presses as hard as it can.
+
+Gravity is switched off on the robot links in both (the real controller compensates it).
 
 The gripper is different, because it must squeeze objects with the real force.  While the fingers move freely
 their target is the measured opening.  While they are blocked by an object (the command is tighter than the
@@ -31,15 +38,18 @@ from scipy.interpolate import PchipInterpolator
 from scipy.ndimage import binary_opening, binary_propagation
 
 from ..robots.yam import ARMS, YamStation
+from .dynamics import inverse_dynamics
 
 PHYSICS_DT = 1.0 / 480       # s
 PAUSE_S = 0.5                # a recorded step longer than this is a pause between action chunks
 SETTLE_S = 0.3               # the arm has reached its resting pose this long after a pause began
 LEAD_IN_S = 0.5              # the first recorded pose is held this long before the replay starts (scene settles)
 
-# Arm servo.  Stiffness and damping are simulation choices: above them the tracking error no longer falls,
-# because the torque limits take over.  Effort and speed limits are the command ranges of the motors in the
-# vendor driver (third_party/i2rt/i2rt/motor_drivers/utils.py: DM4340 on joints 1-3, DM4310 on joints 4-6).
+SERVOS = ("impedance", "stiff")
+
+# Stiff servo.  Stiffness and damping are simulation choices: above them the tracking error no longer falls,
+# because the torque limits take over.  Effort and speed limits (both servos) are the command ranges of the motors
+# in the vendor driver (third_party/i2rt/i2rt/motor_drivers/utils.py: DM4340 on joints 1-3, DM4310 on joints 4-6).
 ARM_STIFFNESS = 1.0e5                                       # N m / rad
 ARM_DAMPING = 1.0e3                                         # N m s / rad
 ARM_MAX_EFFORT = (28.0, 28.0, 28.0, 10.0, 10.0, 10.0)       # N m
@@ -47,10 +57,9 @@ ARM_MAX_SPEED = (10.0, 10.0, 10.0, 30.0, 30.0, 30.0)        # rad / s
 
 # The real joint controller (third_party/i2rt/i2rt/robots/config/yam_v1.yml): torque = kp (command - position)
 # - kd velocity, on top of gravity and friction compensation.  The recording holds command and position, so the
-# torque the real arm had available at each moment is known, and the stiff simulated servo is not allowed more
-# than that plus a margin: a millimetre of scene error then pushes as softly as the real arm would have, instead
-# of with the full motor torque.  The margin covers what the recording does not show (the friction feed-forward
-# of 0.3 / 0.06 N m, gravity compensation error, torque between two frames).
+# torque the real arm had available at each moment is known, and the stiff servo is not allowed more than that
+# plus a margin.  The margin covers what the recording does not show (the friction feed-forward of 0.3 / 0.06
+# N m, gravity compensation error, torque between two frames).
 REAL_KP = (80.0, 80.0, 80.0, 10.0, 10.0, 10.0)              # N m / rad
 REAL_KD = (5.0, 5.0, 5.0, 1.5, 1.5, 1.5)                    # N m s / rad
 EFFORT_MARGIN = (2.8, 2.8, 2.8, 1.0, 1.0, 1.0)              # N m, a tenth of the motor range
@@ -71,9 +80,9 @@ FINGER_STIFFNESS = 0.1 * MOTOR_KP * _RAD_PER_FINGER_M ** 2  # N / m     (3.7e4)
 FINGER_DAMPING = MOTOR_KD * _RAD_PER_FINGER_M ** 2          # N s / m   (9.4e3)
 FINGER_MAX_FORCE = 2 * CLAMP_FORCE                          # N on the driven joint
 FINGER_MAX_SPEED = 30.0 / _RAD_PER_FINGER_M                 # m / s, DM4310 speed range
-# How far inside a held object the finger target is put.  Measured on clamped blocks 6-60 mm wide (with box-shaped
-# fingertip colliders, before the fingers got their hulls; not measured again since): 10 mm gives
-# 50.0 N per finger, steady; 5 mm chatters (44 +- 6 N), 20-30 mm overshoots the limit by 5-9 %.
+# How far inside a held object the finger target is put.  Measured on clamped blocks 6-60 mm wide: 10 mm gives
+# 50.0 N per finger, steady (50.0-50.1 N on 12, 30 and 50 mm blocks with the hull fingers); 5 mm chatters
+# (44 +- 6 N), 20-30 mm overshoots the limit by 5-9 %.
 SQUEEZE_DEPTH = 0.010                                       # m
 
 # Fingertips are printed from a flexible filament with a knurled face.  Rubber-like fingers on cardboard, plastic
@@ -134,11 +143,13 @@ def frame_steps(capture_t: np.ndarray, dt: float = PHYSICS_DT) -> np.ndarray:
     return steps
 
 
-def motion(steps: np.ndarray, values: np.ndarray, dt: float = PHYSICS_DT) -> tuple[np.ndarray, np.ndarray]:
-    """Values (T, D) due at physics steps (T,) -> positions and velocities (N + 1, D) at every step 0..N.
+def motion(steps: np.ndarray, values: np.ndarray, dt: float = PHYSICS_DT) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Values (T, D) due at physics steps (T,) -> positions, velocities and accelerations (N + 1, D) at every step 0..N.
 
     Shape-preserving cubic interpolation: it passes through every recorded value, never overshoots between two
-    of them and has continuous velocity.  Pauses get an extra knot where the robot has come to rest.
+    of them and has continuous velocity.  Pauses get an extra knot where the robot has come to rest.  Velocity
+    and acceleration are the backward differences a simulator that steps velocity first, then position, needs
+    to land on the positions exactly: position[k] = position[k - 1] + dt velocity[k], and likewise velocity.
     """
     pause = np.diff(steps) * dt > PAUSE_S
     rest = steps[:-1][pause] + round(SETTLE_S / dt)
@@ -146,8 +157,9 @@ def motion(steps: np.ndarray, values: np.ndarray, dt: float = PHYSICS_DT) -> tup
     knot_values = np.concatenate([values[:1], values, values[1:][pause]])
     order = np.argsort(knots, kind="stable")
     curve = PchipInterpolator(knots[order] * dt, knot_values[order], axis=0)
-    t = np.arange(steps[-1] + 1) * dt
-    return curve(t), curve.derivative()(t)
+    position = curve(np.arange(steps[-1] + 1) * dt)
+    velocity = np.diff(position, axis=0, prepend=position[:1]) / dt
+    return position, velocity, np.diff(velocity, axis=0, prepend=velocity[:1]) / dt
 
 
 @dataclass
@@ -157,15 +169,24 @@ class Reference:
     frame_step: np.ndarray        # (T,) physics step of each recorded frame
     position: np.ndarray          # (N + 1, J) rad | m
     velocity: np.ndarray          # (N + 1, J) rad/s | m/s
-    max_effort: np.ndarray        # (N + 1, J) N m | N, what each drive may use at each step
+    feed_forward: np.ndarray      # (N + 1, J) N m, what the motion of step k needs from each arm joint (fingers: 0)
+    max_effort: np.ndarray        # (N + 1, J) N m | N, what each drive of the stiff servo may use at each step
     blocked: np.ndarray           # (T, 2) per arm, frames in which the gripper squeezes
 
     @staticmethod
-    def from_episode(episode, station: YamStation, dt: float = PHYSICS_DT) -> "Reference":
-        targets, held = joint_targets(station, episode.state, episode.action)
+    def from_episode(episode, station: YamStation, state: np.ndarray | None = None, dt: float = PHYSICS_DT) -> "Reference":
+        """`state` replaces the recorded joint states where a calibration has corrected them (T, 14)."""
+        state = episode.state if state is None else state
+        targets, held = joint_targets(station, state, episode.action)
         joints = list(targets)
         steps = frame_steps(episode.capture_t, dt)
-        position, velocity = motion(steps, np.stack([targets[j] for j in joints], axis=1), dt)
+        position, velocity, acceleration = motion(steps, np.stack([targets[j] for j in joints], axis=1), dt)
+        # the torque of step k acts on the arm where step k - 1 left it; the second finger mirrors the first
+        column = {j: i for i, j in enumerate(joints)}
+        column |= {j.replace("joint7", "joint8"): i for j, i in column.items() if j.endswith("joint7")}
+        start = np.concatenate([position[:1], position[:-1]])
+        needed = inverse_dynamics(station.urdf, *({j: x[:, i] for j, i in column.items()} for x in (start, velocity, acceleration)))
+        feed_forward = np.stack([np.zeros(len(position)) if j.endswith("joint7") else needed[j] for j in joints], axis=1)
         limit = np.full((len(episode.state), len(joints)), FINGER_MAX_FORCE)
         for a, arm in enumerate(ARMS):
             cols = [joints.index(f"{arm}_joint{i + 1}") for i in range(6)]
@@ -174,4 +195,4 @@ class Reference:
         # each frame's limit holds from the frame before it to the frame after it
         frame = np.clip(np.searchsorted(steps, np.arange(steps[-1] + 1)), 0, len(steps) - 1)
         max_effort = np.maximum(limit[frame], limit[np.maximum(frame - 1, 0)])
-        return Reference(joints, steps, position, velocity, max_effort, held)
+        return Reference(joints, steps, position, velocity, feed_forward, max_effort, held)

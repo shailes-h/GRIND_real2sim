@@ -11,7 +11,7 @@ import isaacsim.core.experimental.utils.stage as stage_utils
 import numpy as np
 from isaacsim.core.experimental.prims import Articulation
 from isaacsim.core.experimental.utils.semantics import add_labels
-from pxr import Gf, PhysxSchema, Sdf, Usd, UsdGeom, UsdLux, UsdPhysics, UsdShade
+from pxr import Gf, PhysxSchema, Sdf, Usd, UsdGeom, UsdLux, UsdPhysics, UsdShade, Vt
 
 from ..robots.sim_urdf import ARMS, ensure_sim_urdf
 from ..robots.yam import YamStation
@@ -24,8 +24,10 @@ ROBOT_LABEL = "robot"
 LIMIT_SLACK = 0.01          # rad; recorded joint angles pass the model's limits by up to 0.001 rad (encoder zero)
 SOLVER_ITERATIONS = (32, 4)   # position, velocity
 ROBOT_COLOUR = (0.03, 0.03, 0.035)
-WHITE_LINKS = ("link2", "link3")   # upper arm and forearm are white on the recorded rigs
-SILVER_COLOUR = (0.62, 0.64, 0.66)  # the camera bodies
+# Upper arm and forearm are white tubes between black motor housings on the recorded rigs.  Each is one mesh;
+# the tube is the stretch of it between these heights (m, along the link's z) where the cross-section is narrow.
+WHITE_TUBES = {"link2": (0.035, 0.225), "link3": (-0.205, -0.045)}
+SILVER_COLOUR = (0.45, 0.47, 0.49)  # the camera bodies
 TABLE_COLOUR = (0.75, 0.62, 0.45)
 
 
@@ -72,6 +74,16 @@ def link_prim(stage: Usd.Stage, link: str) -> Usd.Prim:
     return prim
 
 
+def _tube_faces(mesh: UsdGeom.Mesh, link: Usd.Prim, span: tuple[float, float]) -> UsdGeom.Subset:
+    """The faces of a link's mesh whose centres lie within `span` along the link's z, as a material subset."""
+    to_link = np.array(UsdGeom.XformCache().ComputeRelativeTransform(mesh.GetPrim(), link)[0])      # row vectors
+    z = (np.c_[np.array(mesh.GetPointsAttr().Get()), np.ones(len(mesh.GetPointsAttr().Get()))] @ to_link)[:, 2]
+    counts, indices = np.array(mesh.GetFaceVertexCountsAttr().Get()), np.array(mesh.GetFaceVertexIndicesAttr().Get())
+    centre = np.add.reduceat(z[indices], np.cumsum(counts) - counts) / counts
+    faces = np.flatnonzero((centre > span[0]) & (centre < span[1]))
+    return UsdGeom.Subset.CreateGeomSubset(mesh, "tube", UsdGeom.Tokens.face, Vt.IntArray(faces.tolist()), UsdShade.Tokens.materialBind)
+
+
 def _add_robot(stage: Usd.Stage, station: YamStation):
     stage_utils.add_reference_to_stage(robot_usd(), ROBOT, variants=[("Physics", "physx")])
     add_labels(ROBOT, labels=ROBOT_LABEL)
@@ -102,8 +114,15 @@ def _add_robot(stage: Usd.Stage, station: YamStation):
     for prim in Usd.PrimRange(stage.GetPrimAtPath(ROBOT)):
         if prim.GetName().endswith("_collision") and "_tip_" in prim.GetParent().GetName():      # fingertip hulls
             UsdShade.MaterialBindingAPI.Apply(prim).Bind(pad, UsdShade.Tokens.weakerThanDescendants, "physics")
-        if prim.IsInstance():           # link meshes are instances: their look is set from outside
-            look = white if prim.GetName() in WHITE_LINKS else silver if prim.GetName().endswith("_camera") else dark
+        if prim.IsInstance() and prim.GetName() in WHITE_TUBES:
+            prim.SetInstanceable(False)         # this link's faces get two looks
+            for mesh in Usd.PrimRange(prim):
+                if mesh.IsA(UsdGeom.Mesh):
+                    UsdShade.MaterialBindingAPI.Apply(mesh).Bind(dark)
+                    subset = _tube_faces(UsdGeom.Mesh(mesh), prim.GetParent(), WHITE_TUBES[prim.GetName()])
+                    UsdShade.MaterialBindingAPI.Apply(subset.GetPrim()).Bind(white)
+        elif prim.IsInstance():         # link meshes are instances: their look is set from outside
+            look = silver if prim.GetName().endswith("_camera") else dark
             UsdShade.MaterialBindingAPI.Apply(prim).Bind(look, UsdShade.Tokens.strongerThanDescendants)
 
 
@@ -162,10 +181,10 @@ def build(station: YamStation, scene: Scene) -> Usd.Stage:
     return stage
 
 
-def articulation(reference_joints: list[str]) -> tuple[Articulation, np.ndarray]:
+def articulation(reference_joints: list[str], servo: str) -> tuple[Articulation, np.ndarray]:
     """The robot with its drives set up (call once the stage is playing), and the DOF indices of `reference_joints`.
 
-    Driven joints get the servo constants of `grind.sim.control`; the mirrored finger joints get no drive of
+    Driven joints get the constants of `grind.sim.control` for `servo` (one of its SERVOS); the mirrored finger joints get no drive of
     their own (the mimic constraint moves them).  Gravity is off on every robot link: the real controller
     compensates it, and its residual is part of the recorded motion.
     """
@@ -176,7 +195,8 @@ def articulation(reference_joints: list[str]) -> tuple[Articulation, np.ndarray]
     for arm in ARMS:
         for i in range(6):
             j = names.index(f"{arm}_joint{i + 1}")
-            stiffness[j], damping[j] = control.ARM_STIFFNESS, control.ARM_DAMPING
+            stiffness[j], damping[j] = (control.ARM_STIFFNESS, control.ARM_DAMPING) if servo == "stiff" else \
+                (control.REAL_KP[i], control.REAL_KD[i])
             effort[j], speed[j] = control.ARM_MAX_EFFORT[i], control.ARM_MAX_SPEED[i]
         j = names.index(f"{arm}_joint7")
         stiffness[j], damping[j], effort[j] = control.FINGER_STIFFNESS, control.FINGER_DAMPING, control.FINGER_MAX_FORCE

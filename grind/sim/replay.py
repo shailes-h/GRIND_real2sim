@@ -11,7 +11,8 @@ Writes to --out:
     head_mask.npz   robot mask of every head image (bit-packed)
 
 Needs the head and wrist calibration of the episode (`grind.calib.head`, `grind.calib.wrist`) and, unless
---robot-only, its scene layout (`grind.scene.layout`).
+--robot-only, its scene layout (`grind.scene.layout`).  Joint states are corrected by the arm calibration
+(`grind.calib.arm`) when the episode has one.
 """
 import argparse
 import json
@@ -24,14 +25,17 @@ parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
 parser.add_argument("episode", type=Path)
 parser.add_argument("--out", type=Path, required=True)
 parser.add_argument("--corrections", type=Path, help="replay.json with corrections of the layout (see grind.sim.scene)")
+parser.add_argument("--servo", choices=("impedance", "stiff"), default="impedance", help="how the arms follow the recording (see grind.sim.control)")
 parser.add_argument("--robot-only", action="store_true", help="no scene: the robot alone over a plane it never touches")
 parser.add_argument("--seconds", type=float, default=None, help="replay only this much of the recording")
 parser.add_argument("--no-render", action="store_true", help="physics only: no videos, no mask")
+parser.add_argument("--gui", action="store_true", help="open the Isaac Sim window and watch the replay in real time (no videos); the window stays open afterwards")
 args = parser.parse_args()
+args.no_render = args.no_render or args.gui
 
 from isaacsim import SimulationApp
 
-app = SimulationApp({"headless": True})
+app = SimulationApp({"headless": not args.gui})
 
 import av
 import carb
@@ -41,6 +45,7 @@ from isaacsim.core.experimental.prims import RigidPrim
 from isaacsim.core.simulation_manager import SimulationManager
 from scipy.spatial.transform import Rotation
 
+from grind.calib import arm as arm_calibration
 from grind.calib import head
 from grind.calib.wrist import mounted_camera
 from grind.data.episode import Episode
@@ -54,6 +59,7 @@ from grind.sim.scene import Scene
 from grind.sim.score import score, table
 
 HEAD = "head_image"
+GUI_EVERY = 8               # physics steps per window redraw
 FREE_PLANE_Z = -0.02        # m; below everything the recorded robots reach
 
 
@@ -89,7 +95,9 @@ def main():
     robot_fix = corrections.get("robot", {})
     if robot_fix:
         station = YamStation(right_base_offset=station.right_base_offset + np.array(robot_fix["right_base_shift_mm"]) / 1000)
-    reference = Reference.from_episode(episode, station)
+    arm_file = calib / "arm.json"
+    state = arm_calibration.corrected(station, episode.state, arm_calibration.load(arm_file)) if arm_file.exists() else episode.state
+    reference = Reference.from_episode(episode, station, state)
     n_frames = len(episode) if args.seconds is None else \
         int(np.searchsorted(episode.capture_t - episode.capture_t[0], args.seconds, side="right"))
     n_steps = int(reference.frame_step[n_frames - 1])
@@ -111,7 +119,7 @@ def main():
     settings.set_bool("/app/player/playSimulations", True)      # physics must initialise on play ...
     app_utils.play(commit=True)
     settings.set_bool("/app/player/playSimulations", False)     # ... but only explicit steps advance it
-    robot, driven = sim_station.articulation(reference.joints)
+    robot, driven = sim_station.articulation(reference.joints, args.servo)
     names = list(robot.dof_names)
     flanges = RigidPrim([str(sim_station.link_prim(stage, f"{arm}_gripper").GetPath()) for arm in ARMS])
     objects = RigidPrim([sim_station.object_path(item) for item in scene.objects]) if scene.objects else None
@@ -123,6 +131,7 @@ def main():
     robot.set_dof_positions(start)
     robot.set_dof_velocities(np.zeros_like(start))
     max_effort = robot.get_dof_max_efforts().numpy()[0].copy()
+    feed_forward = np.zeros(len(names), np.float32)
 
     shading = {HEAD: np.load(scene.head_shading)} if scene.head_shading else {}
     renderer = None if args.no_render else Renderer(cameras, HEAD, scene.environment is not None, shading)
@@ -138,11 +147,18 @@ def main():
     frame = 0
     started = time.time()
     for step in range(1, n_steps + 1):
-        max_effort[driven] = reference.max_effort[step]
-        robot.set_dof_max_efforts(max_effort)
+        if args.servo == "stiff":
+            max_effort[driven] = reference.max_effort[step]
+            robot.set_dof_max_efforts(max_effort)
+        else:
+            feed_forward[driven] = reference.feed_forward[step]
+            robot.set_dof_efforts(feed_forward)
         robot.set_dof_position_targets(reference.position[step].astype(np.float32), dof_indices=driven)
         robot.set_dof_velocity_targets(reference.velocity[step].astype(np.float32), dof_indices=driven)
         SimulationManager.step(steps=1)
+        if args.gui and step % GUI_EVERY == 0:      # redraw the window at about 60 Hz, paced to real time
+            app.update()
+            time.sleep(max(0.0, step * PHYSICS_DT - (time.time() - started)))
         q[step] = robot.get_dof_positions().numpy()[0]
         tcp[step] = poses(flanges) @ FLANGE_T_TCP
         if objects:
@@ -167,13 +183,13 @@ def main():
         dof_names=np.array(names), q=q, joints=np.array(reference.joints), q_target=reference.position[:n_steps + 1],
         arms=np.array(ARMS), tcp=tcp, blocked=reference.blocked[:n_frames], right_base_offset=station.right_base_offset,
         table_z=scene.table_z, objects=np.array([item.name for item in scene.objects]), object_poses=object_poses)
-    run = dict(episode=uid, frames=n_frames, physics_steps=n_steps, simulated_s=round(n_steps * PHYSICS_DT, 2),
+    run = dict(episode=uid, servo=args.servo, arm_calibration=arm_file.exists(), frames=n_frames, physics_steps=n_steps, simulated_s=round(n_steps * PHYSICS_DT, 2),
                wall_s=round(seconds, 1), rendered=not args.no_render)
-    report = dict(**run, **tracking(args.out / "replay.npz", episode, station))
+    report = dict(**run, **tracking(args.out / "replay.npz", state, station))
     (args.out / "tracking.json").write_text(json.dumps(report, indent=1))
     print(json.dumps(report, indent=1))
     if scene.objects:
-        recorded = station.tcp_poses(episode.state[:n_frames])
+        recorded = station.tcp_poses(state[:n_frames])
         scores = score(scene, object_poses[steps], tcp[steps], np.stack([recorded[arm] for arm in ARMS], axis=1),
                        reference.blocked[:n_frames], ARMS)
         (args.out / "scores.json").write_text(json.dumps(dict(**run, corrections=corrections, objects=scores), indent=1))
@@ -186,4 +202,6 @@ if __name__ == "__main__":
     except Exception:      # Kit would otherwise swallow the error and exit 0
         traceback.print_exc()
         os._exit(1)
+    while args.gui and app.is_running():      # leave the final scene up for inspection until the window is closed
+        app.update()
     app.close()

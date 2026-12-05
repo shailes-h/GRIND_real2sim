@@ -52,10 +52,13 @@ CABLE = [(1.56, 0.62, -0.20), (1.50, 0.60, -0.455), (1.363, 0.644, -0.455), (1.2
          (1.219, 0.599, -0.645), (1.165, 0.505, -0.645), (0.95, 0.35, -0.645)]
 PAPER_ON_FLOOR = (1.06, 1.04)     # small white sheet beside the trolley (wrist frames; +-10 cm)
 
-# Edge of the light grey panel leaning over the near right corner: 3D line from the head view and right wrist
-# frames 680 / 690 / 700 (plane-plane intersections agree to ~3 cm).  Which way the panel extends from that edge is
-# not measured: modelled as a flat board continuing sideways (away from the table) from it.
-PANEL_EDGE = ((0.0, -0.262, 0.610), (0.75, -0.916, 0.090))
+# Edge of the grey panel over the near right corner.  Its line in the head view is measured; its depth is not:
+# triangulated with right wrist frames 680 / 690 / 700 it came out 0.1-0.6 m above the table, ((0.0, -0.262,
+# 0.610), (0.75, -0.916, 0.090)), but a board there hides the right arm, and in the recording the arm passes in
+# front of the panel (head frames 0 and 164) while the panel hides the table.  So the edge is put on the same
+# head-camera rays 1 cm above the table top: behind the arm, in front of the table.  Which way the panel extends
+# from the edge is not measured: modelled as a flat board continuing sideways (away from the table) from it.
+PANEL_EDGE = ((-0.073, -0.439, 0.010), (0.823, -0.991, 0.010))
 PANEL_WIDTH = 0.6
 PANEL_THICKNESS = 0.02
 

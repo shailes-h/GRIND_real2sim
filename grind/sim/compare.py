@@ -33,8 +33,8 @@ def _spread(x: np.ndarray) -> dict:
     return dict(rms=round(float(np.sqrt((x ** 2).mean())), 4), max=round(float(np.abs(x).max()), 4))
 
 
-def tracking(replay_npz: Path | str, episode: Episode, station: YamStation) -> dict:
-    """Simulated against recorded motion at the recorded frames.
+def tracking(replay_npz: Path | str, state: np.ndarray, station: YamStation) -> dict:
+    """Simulated against recorded motion ((T, 14) joint states) at the recorded frames.
 
     Arm joints in degrees, finger travel in mm (over all frames, and over the frames in which the gripper was
     not squeezing anything), tool-centre position in mm and orientation in degrees against forward kinematics
@@ -44,7 +44,7 @@ def tracking(replay_npz: Path | str, episode: Episode, station: YamStation) -> d
     steps = run["frame_step"]
     names = run["dof_names"].tolist()
     q = run["q"][steps]
-    state = episode.state[:len(steps)]
+    state = state[:len(steps)]
     recorded = station.joint_values(state)
     recorded_tcp = station.tcp_poses(state)
     out = {}
