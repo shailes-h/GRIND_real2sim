@@ -27,7 +27,7 @@ from scipy.optimize import minimize
 
 from ..data.episode import Episode
 from ..robots.yam import ARMS, YamStation
-from ..scene.fit import Pose, render_visible
+from ..scene.fit import Pose, fill_holes, render_visible
 from ..scene.layout import Scene
 from ..scene.spec import ROOT, load_objects, scene_dir
 from . import wrist
@@ -94,8 +94,11 @@ def untouched_until(track: dict) -> int:
     return track["frame"][-1]
 
 
-def sightings(scene: Scene, layout: dict, arm: str, p: np.ndarray) -> list[Sighting]:
-    """Every slow wrist frame of `arm` that shows a not yet touched object clear of the fingers and the border."""
+def sightings(scene: Scene, layout: dict, arm: str, p: np.ndarray, until=untouched_until) -> list[Sighting]:
+    """Every slow wrist frame of `arm` that shows a not yet touched object clear of the fingers and the border.
+
+    `until` gives, for an object's track in the layout, the last frame it counts as untouched.
+    """
     slow = set(wrist.slow_frames(scene.episode).tolist())
     placed, out = {}, []
     for record in layout["objects"]:
@@ -104,11 +107,13 @@ def sightings(scene: Scene, layout: dict, arm: str, p: np.ndarray) -> list[Sight
         pose = Pose(initial["position"][0], initial["position"][1], np.radians(initial["yaw_deg"]))
         placed[name] = pose.place(scene.triangles[name], plane)
         occluder = placed.get(initial["support"])
-        last = untouched_until(record["track"])
+        last = until(record["track"])
         frames, scores, masks = scene.masks[name][f"{arm}_image"]
         for f, score, mask in zip(frames.tolist(), scores.tolist(), masks):
             if score == 0 or f not in slow or f > last or mask.sum() < MIN_PX:
                 continue
+            if occluder is None:
+                mask = fill_holes(mask)          # what lies in the object is cut out of its mask, not out of its outline
             camera = camera_at(scene.station, scene.episode.state, arm, p, f, mask.shape)
             expected = render_visible(camera, placed[name], occluder)
             blocked = scene.robot_zone(camera, scene.episode.state[f])

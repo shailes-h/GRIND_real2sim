@@ -80,6 +80,10 @@ class Urdf:
                     file = self.path.parent / m.get("filename").removeprefix("package://")   # absolute names stay absolute
                     scale = np.array([float(x) for x in m.get("scale", "1 1 1").split()])
                     self.visuals.setdefault(l.get("name"), []).append(Visual(file, _origin(v), scale))
+        self.inertials: dict[str, tuple[float, np.ndarray]] = {}      # link -> mass (kg), centre of mass in the link frame
+        for l in root.findall("link"):
+            if l.find("inertial/mass") is not None:
+                self.inertials[l.get("name")] = (float(l.find("inertial/mass").get("value")), _origin(l.find("inertial"))[:3, 3])
         self.joints: dict[str, Joint] = {}
         for j in root.findall("joint"):
             axis, lim, mim = j.find("axis"), j.find("limit"), j.find("mimic")

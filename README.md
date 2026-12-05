@@ -21,6 +21,7 @@ The repository grows one tested step at a time. Each version below is tagged.
 | v0.8 | Environments: table, floor, walls, nearby furniture and lights for each episode, built in Blender from the calibrated views and exported to USD; table and floor carry textures taken from the recording | `pytest`; table outline within 0.3 px of the top camera view (000826) |
 | v0.9 | Wrist camera refinement against static scene objects, with a held-out acceptance test; a correction is kept only when views are spread at least 20° and held-out outlines improve | `pytest`; 004248 left accepted (held-out object outline 9.6 → 2.1 px), other three cameras keep the finger calibration |
 | v0.10 | Full scene replay: objects and environment loaded with the robot, torque limits taken from the recorded controller effort, finger colliders from the finger mesh, per-episode corrections in `scenes/<robot>/<episode>/replay.json`, and scoring of object motion against the recording | `pytest`; 000826 grasps, carries and drops the tin into the pot (lift 170 mm vs 172 mm real); pot knock not reproduced; 004248 fails at the release |
+| v0.11 | Arm model test (joint offsets and gravity sag fitted against head and wrist evidence, held-out acceptance) and an object recheck that refits one object's pose, scale and height from head and wrist views | `pytest`; no arm model accepted on either episode (sag coefficients fit to about zero); 000826 pot found about 1.9 cm too short |
 
 ## Layout
 
