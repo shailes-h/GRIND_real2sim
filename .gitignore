@@ -11,3 +11,6 @@ __pycache__/
 *.log
 /env.local.sh
 /.local/
+.venv-live/
+datasets/
+.venv-lerobot/

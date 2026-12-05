@@ -9,3 +9,11 @@
 [submodule "third_party/i2rt"]
 	path = third_party/i2rt
 	url = https://github.com/i2rt-robotics/i2rt
+[submodule "third_party/inspect-robots"]
+	path = third_party/inspect-robots
+	url = https://github.com/robocurve/inspect-robots
+	ignore = dirty
+[submodule "third_party/lerobot"]
+	path = third_party/lerobot
+	url = git@github.com:shailes-h/lerobot.git
+	ignore = dirty
