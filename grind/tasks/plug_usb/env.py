@@ -16,7 +16,9 @@ Episodes start at the recorded start (hub pose randomised by `HUB_XY_NOISE`, `HU
 `demo_path`, at a state of the ground-truth replay (`grind.tasks.plug_usb.replay --states`), so every phase of
 the task is met from the start of training.  Reward, by phase: reach the plug and pull it out; once out, bring
 the shell tip over a port and push it in, aligned; once seated, open both grippers.  Each later phase earns
-more per step than any earlier one, and success adds `SUCCESS_BONUS` and ends the episode.
+more per step than any earlier one; the success state itself earns the most and is kept until the episode
+ends (ending the episode at success would make holding on, seated, pay more than letting go), and reaching it
+first adds `SUCCESS_BONUS`.
 """
 from __future__ import annotations
 
@@ -56,8 +58,14 @@ CABLE_ARMATURE = 1e-5          # kg m^2 per cable hinge: conditions the chain of
 HUB_XY_NOISE = 0.02            # m, half-range of the hub's start position around the measured one
 HUB_YAW_NOISE = math.radians(10.0)
 DEMO_FRACTION = 0.5            # of resets that start from a ground-truth replay state (when given)
-SUCCESS_BONUS = 50.0
+SUCCESS_BONUS = 10.0
 REACH_SCALE = 0.03             # m
+RETENTION_FORCE = 8.0          # N; USB-A specifies 10 N minimum extraction when new, cheap hubs hold less
+RETENTION_RANGE = (4.0, 12.0)  # N, randomised per episode
+RETENTION_BAND = 0.003         # m above the seated position
+RETENTION_LATERAL = 0.001      # m
+RETENTION_TILT = math.radians(15.0)
+BROKEN_SPEED = 20.0            # m/s or rad/s: a copy moving faster than this has blown up and is restarted
 
 FLANGE_T_TCP = ((0.0, -1.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 1.0, 0.14465), (0.0, 0.0, 0.0, 1.0))
 
@@ -146,7 +154,9 @@ class PlugUsbEnvCfg(DirectRLEnvCfg):
     finger_kp: float = FINGER_KP
     finger_force: float = FINGER_FORCE
     cable_armature: float = CABLE_ARMATURE
-    terminate_on_success: bool = True
+    terminate_on_success: bool = False
+    retention_force: float = RETENTION_FORCE
+    retention_range: tuple[float, float] | None = RETENTION_RANGE     # None: always `retention_force`
     sim: SimulationCfg = SimulationCfg(
         dt=1 / 240,
         gravity=(0.0, 0.0, -9.81),
@@ -157,6 +167,9 @@ class PlugUsbEnvCfg(DirectRLEnvCfg):
     scene: PlugUsbSceneCfg = PlugUsbSceneCfg(num_envs=16, env_spacing=1.5, replicate_physics=True)
 
 
+IMAGE_NOISE = 0.02             # per-pixel noise of the student's images
+IMAGE_GAIN = 0.15              # +- per colour channel, per episode
+IMAGE_SHIFT = 0.08             # +- brightness, per episode
 IMAGE_SCALE = 0.2              # rendered images are the real 640 x 480 ones scaled by this (128 x 96)
 
 
@@ -247,17 +260,21 @@ class PlugUsbEnv(DirectRLEnv):
         self.stroke = self.scene_info["robot"]["finger_stroke"]
         H = self.scene_info["hub"]["size"][2]
         seats = [port_pose(i)[:3, 3] for i in range(self.scene_info["hub"]["ports"])]
-        self.seats = torch.tensor(seats, dtype=torch.float32, device=self.device)          # (P, 3) hub frame
+        self.seats = torch.tensor(np.array(seats), dtype=torch.float32, device=self.device)   # (P, 3) hub frame
         self.top_z = H
         self.flange_T_tcp = _transform(FLANGE_T_TCP, self.device)
         self.targets = torch.zeros(self.num_envs, 14, device=self.device)                  # arm q (12) + grippers (2)
         self.was_out = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         self.success = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        self.succeeded = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)        # this episode
+        self.retention = torch.full((self.num_envs,), cfg.retention_force, device=self.device)
+        self.image_jitter = torch.tensor([1.0, 1.0, 1.0, 0.0], device=self.device).repeat(self.num_envs, 1)
         self.start_state = torch.tensor(self.scene_info["robot"]["start_state"], dtype=torch.float32, device=self.device)
         self.seat_z = float(seats[0][2])
         self.plug_grip = torch.tensor([0.0, 0.0, SHELL[2] + BODY[2] / 2], device=self.device)   # body centre, plug frame
         self.previous_actions = torch.zeros(self.num_envs, 14, device=self.device)
         self.hub_start = torch.zeros(self.num_envs, 3, device=self.device)                  # x, y (env frame), yaw
+        self.broken = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         self._set_pad_friction()
         self.wrist_cameras = {}
         for arm in ("left", "right"):
@@ -338,8 +355,10 @@ class PlugUsbEnv(DirectRLEnv):
         self.targets[:, 12], self.targets[:, 13] = targets[:, 6], targets[:, 13]
 
     def _pre_physics_step(self, actions: torch.Tensor):
-        self.actions = actions.clamp(-1.0, 1.0)
+        self.actions = torch.nan_to_num(actions).clamp(-1.0, 1.0)
         self.targets[:, :12] += self.cfg.action_scale * self.actions[:, :12]
+        limits = self.robot.data.soft_joint_pos_limits.torch[:, self.arm_ids]        # the real arm cannot go further
+        self.targets[:, :12] = torch.maximum(torch.minimum(self.targets[:, :12], limits[..., 1]), limits[..., 0])
         self.targets[:, 12:] = 0.5 * (self.actions[:, 12:] + 1.0)
 
     def _move_wrist_cameras(self):
@@ -360,6 +379,25 @@ class PlugUsbEnv(DirectRLEnv):
         for a in range(2):
             q[:, self.finger_ids[a]] = (self.targets[:, 12 + a].clamp(0, 1) * self.stroke)[:, None]
         self.robot.set_joint_position_target_index(target=q)
+        self._apply_retention()
+
+    def _apply_retention(self):
+        """A USB-A receptacle's spring tabs hold a seated plug: while the shell tip is within `RETENTION_BAND` of
+        the bottom of a port, centred and upright, the plug is pulled in with `retention_force` and the hub, at the
+        port, equally out.  Pulling a plug out therefore lifts the hub unless something holds the hub down."""
+        from isaaclab.utils.math import quat_apply
+        if self.cfg.retention_force <= 0:
+            return
+        s = self.task_state()
+        held = (s["lateral"] < RETENTION_LATERAL) & (s["depth"] < RETENTION_BAND) & (s["depth"] > -0.002) & \
+               (s["tilt"] < RETENTION_TILT)
+        hub_q = self.hub.data.body_quat_w.torch[:, self.hub_body]
+        down = quat_apply(hub_q, torch.tensor([0.0, 0.0, -1.0], device=self.device).expand(self.num_envs, 3))
+        f = down * (self.retention * held)[:, None]
+        tip = self.hub.data.body_pos_w.torch[:, self.plug_body]
+        self.hub.permanent_wrench_composer.set_forces_and_torques_index(
+            forces=torch.stack([f, -f], 1), positions=torch.stack([tip, tip], 1),
+            body_ids=[self.plug_body, self.hub_body], is_global=True)
 
     # ----- RL interface -----
     def _get_observations(self) -> dict:
@@ -381,7 +419,21 @@ class PlugUsbEnv(DirectRLEnv):
                          torch.stack([s["seated"].float(), s["released"].float(), self.was_out.float(),
                                       self.episode_length_buf.float() / self.max_episode_length,
                                       torch.zeros_like(s["depth"]), torch.zeros_like(s["depth"])], 1)], 1)
-        return {"policy": obs}
+        out = {"policy": torch.nan_to_num(obs, 0.0, 0.0, 0.0)}    # a broken copy (see `is_broken`) restarts
+        if self.wrist_cameras:                 # the student: what the real robot has
+            out["proprio"] = torch.cat([arm_q, 0.1 * arm_dq, self.targets,
+                                        (self.episode_length_buf.float() / self.max_episode_length)[:, None]], 1)
+            for name in ("top", "left_wrist", "right_wrist"):
+                out[name] = self._image(name)
+        return out
+
+    def _image(self, name: str) -> torch.Tensor:
+        """(N, 3, H, W) in [0, 1], with per-episode colour gains, brightness and per-frame noise (sim-to-real)."""
+        rgb = self.scene[f"{name}_camera"].data.output["rgb"]
+        rgb = (rgb.torch if hasattr(rgb, "torch") else rgb)[..., :3].float().permute(0, 3, 1, 2) / 255.0
+        a = self.image_jitter
+        rgb = rgb * a[:, :3, None, None] + a[:, 3:4, None, None]
+        return (rgb + IMAGE_NOISE * torch.randn_like(rgb)).clamp(0.0, 1.0)
 
     def _get_rewards(self) -> torch.Tensor:
         s = self.task_state()
@@ -399,19 +451,37 @@ class PlugUsbEnv(DirectRLEnv):
         insert = 3.0 + near + 2.0 * over * aligned + 3.0 * over * aligned * down
         # phase 3, seated: let go with both grippers
         release = 10.0 + 2.0 * self.gripper_opening().clamp(0, 1).mean(1)
-        phase = torch.where(self.was_out & s["seated"], release, torch.where(self.was_out, insert, pull))
+        phase = torch.where(self.success, torch.full_like(release, 15.0),
+                            torch.where(self.was_out & s["seated"], release, torch.where(self.was_out, insert, pull)))
+        first = self.success & ~self.succeeded
+        self.succeeded |= self.success
+        self.extras["log"] = dict(success=self.success.float().mean(), succeeded=self.succeeded.float().mean(),
+                                  out=self.was_out.float().mean(), seated_after_out=(self.was_out & s["seated"]).float().mean(),
+                                  broken=self.broken.float().mean())
         hub_shift = torch.linalg.norm(self.hub.data.body_pos_w.torch[:, self.hub_body, :2] - self.scene.env_origins[:, :2]
                                       - self.hub_start[:, :2], dim=1)
         rate = ((self.actions - self.previous_actions) ** 2).sum(1)
         self.previous_actions = self.actions.clone()
-        return 0.1 * phase + SUCCESS_BONUS * self.success.float() - 2.0 * torch.clamp(hub_shift - 0.05, min=0.0) \
+        reward = 0.1 * phase + SUCCESS_BONUS * first.float() - 2.0 * torch.clamp(hub_shift - 0.05, min=0.0) \
             - 0.005 * rate - 0.002 * (self.actions[:, :12] ** 2).sum(1)
+        return torch.where(self.broken, torch.zeros_like(reward), torch.nan_to_num(reward))
 
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
         hub_z = self.hub.data.body_pos_w.torch[:, self.hub_body, 2]
         fell = hub_z < self.scene_info["table_z"] - 0.05
+        self.broken = self.is_broken()
         timeout = self.episode_length_buf >= self.max_episode_length - 1
-        return (self.success & self.cfg.terminate_on_success) | fell, timeout
+        return (self.success & self.cfg.terminate_on_success) | fell | self.broken, timeout
+
+    def is_broken(self) -> torch.Tensor:
+        """(N,) copies whose simulation has blown up (non-finite or absurdly fast): rare, from violent contacts
+        under random exploration; they are restarted and earn nothing for that step."""
+        robot_v = self.robot.data.joint_vel.torch[:, self.arm_ids]
+        hub_v = self.hub.data.body_lin_vel_w.torch
+        state = torch.cat([self.robot.data.joint_pos.torch, robot_v, self.hub.data.body_pos_w.torch.flatten(1),
+                           hub_v.flatten(1)], 1)
+        return ~torch.isfinite(state).all(1) | (robot_v.abs().amax(1) > BROKEN_SPEED) | \
+            (torch.nan_to_num(hub_v, nan=1e9).norm(dim=-1).amax(1) > BROKEN_SPEED)
 
     def _reset_idx(self, env_ids):
         super()._reset_idx(env_ids)
@@ -451,7 +521,13 @@ class PlugUsbEnv(DirectRLEnv):
         self.targets[env_ids] = targets
         self.was_out[env_ids] = was_out
         self.success[env_ids] = False
+        self.succeeded[env_ids] = False
         self.previous_actions[env_ids] = 0.0
+        self.image_jitter[env_ids, :3] = 1.0 + IMAGE_GAIN * (2 * torch.rand(n, 3, device=self.device) - 1)
+        self.image_jitter[env_ids, 3] = IMAGE_SHIFT * (2 * torch.rand(n, device=self.device) - 1)
+        if self.cfg.retention_range is not None:
+            lo, hi = self.cfg.retention_range
+            self.retention[env_ids] = lo + (hi - lo) * torch.rand(n, device=self.device)
 
     # ----- replay support -----
     def restore(self, state: dict[str, torch.Tensor], env_ids: torch.Tensor | None = None):
@@ -471,6 +547,8 @@ class PlugUsbEnv(DirectRLEnv):
         self.robot.set_joint_position_target_index(target=state["robot_q"], env_ids=env_ids)
         self.targets[env_ids] = state["targets"]
         self.was_out[env_ids] = state["was_out"].bool()
+        self.success[env_ids] = False
+        self.succeeded[env_ids] = False
 
     def snapshot(self) -> dict[str, torch.Tensor]:
         """Everything a reset needs to put env 0..N back in its present state (see `_reset_idx`)."""

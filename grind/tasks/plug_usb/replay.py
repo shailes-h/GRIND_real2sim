@@ -2,12 +2,14 @@
 
     $GRIND_LAB_PYTHON -m grind.tasks.plug_usb.replay runs/live/scenes/plug_usb/scene.json --out runs/live/scenes/plug_usb/replay
 
-Arm joints follow the recorded state (where the real arm was); grippers follow the recorded command, since a
-gripper squeezing an object is held open by it and its measured opening would not squeeze (see
-`grind.sim.control`).  Writes replay.json: per frame the plug's lateral offset from its nearest port, insertion
-depth, tilt, whether it is out / seated, the grippers' openings, and the hub pose; and the summary: when the
-plug first came out, when it was seated again, and whether the episode ends in success.  With `--states`, also
-states.npz: every frame's full simulator state (`PlugUsbEnv.snapshot`), the reset states of training.
+Arm joints and grippers follow the recorded commands through the real servo gains (gravity is compensated on the
+real arms and off on the simulated links), so where the real arm pressed on something (the left gripper holds
+the hub down by pressing on it) the simulated one presses as hard; a gripper closed on an object likewise
+squeezes it.  `--arms state` follows the recorded positions instead.  Writes replay.json: per frame the plug's
+lateral offset from its nearest port, insertion depth, tilt, whether it is out / seated, the grippers' openings,
+and the hub pose; and the summary: when the plug first came out, when it was seated again, whether the episode
+ends in success, and per copy how it ended.  With `--states`, also states.npz: every frame's full simulator
+state (`PlugUsbEnv.snapshot`) of a copy that succeeded, the reset states of training.
 
 The teleoperator re-inserted the plug by searching around the real hub for ~20 s; in simulation the hub is a few
 millimetres to centimetres from where it really was, so that search misses.  `--expert-from 55` hands the right
@@ -37,6 +39,10 @@ def main():
     ap.add_argument("--finger-kp", type=float)
     ap.add_argument("--finger-force", type=float)
     ap.add_argument("--cable-armature", type=float)
+    ap.add_argument("--arms", choices=("state", "action"), default="action",
+                    help="arm targets: the recorded commands (default; the same servo then presses as hard as the real "
+                         "one did) or the recorded positions")
+    ap.add_argument("--retention", type=float, help="N holding a seated plug in its port (env default if not given)")
     ap.add_argument("--expert-from", type=float,
                     help="s: from then until the recorded release, the right arm is steered by the scripted inserter "
                          "(grind.tasks.plug_usb.expert) instead of following the recording")
@@ -57,6 +63,9 @@ def main():
     cfg.episode_length_s = 1e6
     cfg.hub_xy_noise = cfg.hub_yaw_noise = 0.0
     cfg.terminate_on_success = False
+    cfg.retention_range = None
+    if args.retention is not None:
+        cfg.retention_force = args.retention
     env = PlugUsbEnv(cfg)
     scene = env.scene_info
     state = torch.tensor(scene["trajectory"]["state"], dtype=torch.float32, device=env.device)
@@ -88,8 +97,9 @@ def main():
         expert, expert_from = Inserter(env, scene["hub"]["start_port"]), int(args.expert_from * fps)
     frames, snapshots, images, t0 = [], [], {}, time.time()
     cameras = [c for c in ("top", "left_wrist", "right_wrist") if args.video]
+    source = action if args.arms == "action" else state
     for k in range(first, last):
-        target = state[k].clone()
+        target = source[k].clone()
         target[6], target[13] = action[k, 6], action[k, 13]
         target = target.expand(env.num_envs, -1).clone()
         if expert is not None and k >= expert_from:
@@ -99,7 +109,7 @@ def main():
                 target[:, 7:13] = expert.step()
             else:                         # after the release: the recording, shifted by where the expert left the arm
                 if shift is None:
-                    shift = expert.q - state[release, 7:13]
+                    shift = expert.q - source[release, 7:13]
                 target[:, 7:13] += shift
         env.set_targets(target)
         env._pre_physics_step = lambda a: setattr(env, "actions", a)     # targets are set directly
@@ -107,7 +117,7 @@ def main():
         s = env.task_state()
         ever = env.success.clone() if k == first else ever | env.success
         if args.states:
-            snapshots.append({k: v[0].cpu().numpy() for k, v in env.snapshot().items()})
+            snapshots.append({k: v.cpu().numpy() for k, v in env.snapshot().items()})
         if cameras and (k - first) % args.video_every == 0:
             images.setdefault("frame", []).append(k)
             for c in cameras:
@@ -131,13 +141,19 @@ def main():
     summary = dict(expert_from_s=args.expert_from, first_out_s=out_t, reseated_s=reseat_t, ends_seated=frames[-1]["seated"], final_port=frames[-1]["port"],
                    success_s=next((f["t"] for f in frames if f["success"]), None), success=bool(env.success[0]),
                    envs_succeeded=f"{int(ever.sum())}/{env.num_envs}", envs_ending_in_success=f"{int(env.success.sum())}/{env.num_envs}",
-                   wall_s=time.time() - t0, sim_s=(last - first) / fps)
+                   wall_s=time.time() - t0, sim_s=(last - first) / fps,
+                   per_env=[dict(success=bool(a), lateral_mm=round(float(b) * 1000, 1), depth_mm=round(float(c) * 1000, 1),
+                                 tilt_deg=round(float(np.degrees(float(d))), 1), out=bool(e), grippers=np.round(g.cpu().numpy(), 2).tolist())
+                            for a, b, c, d, e, g in zip(ever, s["lateral"], s["depth"], s["tilt"], env.was_out, env.gripper_opening())])
+    keep = int(ever.nonzero()[0, 0]) if ever.any() else 0      # states.npz: the first copy that succeeded, else 0
+    if snapshots:
+        summary["states_from_env"] = keep
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "replay.json").write_text(json.dumps(dict(summary=summary, frames=frames)))
     if images:
         np.savez_compressed(args.out / "images.npz", **{k: np.stack(v) for k, v in images.items()})
     if snapshots:
-        np.savez_compressed(args.out / "states.npz", **{k: np.stack([x[k] for x in snapshots]) for k in snapshots[0]})
+        np.savez_compressed(args.out / "states.npz", **{k: np.stack([x[k][keep] for x in snapshots]) for k in snapshots[0]})
     print(json.dumps(summary, indent=1))
     app.close()
 

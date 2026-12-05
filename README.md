@@ -1,76 +1,190 @@
-# GRIND real2sim
+# GRIND real2sim: live rig → simulation → policy → rig
 
-Turns a recorded robot episode (top + two wrist videos, joint trajectory) into a physics scene in Isaac Sim that
-replays it. Input: a [RoboColosseum-25K](https://huggingface.co/datasets/RoboColosseum/RoboColosseum-25K) bimanual YAM
-episode. Output: a real-vs-sim side-by-side video and a scene you can open and inspect.
+A real bimanual YAM rig is measured into a simulated copy of the scene. The recorded ground-truth (GT) episode is
+replayed in that copy until it succeeds there by a clear rule. Thousands of randomised copies then train a policy:
+first a teacher that sees the simulator's state, then a light vision student distilled from it. The student runs
+on the real robot, and what it does there feeds the next round of simulation updates.
+
+The first task is **plug_usb**: pull a USB plug out of one port of a hub and seat it in another.
+Success, the same rule in replay, reward and evaluation: the plug is seated in a USB-A port (after having been
+out) and both grippers are open.
+
+```
+rig ──identify──► rig.json ──record──► GT episode ──calibrate──► camera + arm poses
+ │                                                                    │
+ └─scan / snapshot (look, no grasping)──► measure ──► build ──► scene.json
+                                                                       │
+             replay (GT in sim, success) ──► states.npz ──► train (teacher, PPO, 2048 copies)
+                                                                       │
+                       deploy (real robot) ◄── evaluate ◄── distill (vision student)
+                            │
+                            └──► logs → update the scene → train again
+```
+
+On the rig the robot only looks at and lightly touches the scene. Everything that handles the plug happens in
+simulation.
 
 ## Requirements
 
-- Linux, NVIDIA GPU (tested: 1× RTX 5090, 60 GB RAM)
-- Isaac Sim 6.1, Blender 4.5 (installed by `setup/`)
-- A Python env with SAM 3 for masks, given as `GRIND_PERCEPTION_PYTHON`
-- Hugging Face token with access to the dataset
-- AI agent for object building: [Claude Code](https://claude.com/claude-code) installed and logged in
-  (`claude login`, or `ANTHROPIC_API_KEY` set)
-  - it writes each object's Blender model and its physics, checks it in simulation and retries until accepted
-  - it runs unattended, so allow Bash/Read/Write for this folder in Claude Code's settings
-  - another agent: `--agent "<command>"` (reads the prompt on stdin)
+- Linux and an NVIDIA GPU. Tested on 1× RTX 5090 with 60 GB RAM.
+- The rig:
+  - two YAM arms on SocketCAN;
+  - two STAR Arm 102 leaders for teleoperation;
+  - a RealSense D435 over the table and a D405 on each wrist.
+- Four Python environments:
+
+| Environment | What it runs | How |
+|---|---|---|
+| `.venv-live` | `grind.live.identify` (CAN, cameras, leaders) | `uv venv -p 3.11 .venv-live`, then `uv pip install -p .venv-live -e third_party/lerobot -e third_party/lerobot/i2rt pyrealsense2 python-can` |
+| `.venv-lerobot` | recording, scans, snapshots, deployment (robot I/O) | `uv venv -p 3.10 .venv-lerobot`, then `uv pip install -p .venv-lerobot -e third_party/lerobot -e third_party/lerobot/i2rt pyrealsense2 trimesh` |
+| `$GRIND_HARNESS_PYTHON` | calibration, measurement, scene build, comparison, tests | `setup/harness.sh` |
+| `$GRIND_LAB_PYTHON` | simulation and training: Isaac Lab 3.0 on Isaac Sim 6.2 with rsl_rl | see below |
+
+Install Isaac Lab once, in its own environment:
+
+```sh
+git clone --depth 1 --branch v3.0.0 https://github.com/isaac-sim/IsaacLab.git ../IsaacLab-3.0
+(cd ../IsaacLab-3.0 && UV_PROJECT_ENVIRONMENT=$PWD/../envs/rclab uv sync --extra isaacsim --extra rsl-rl)
+echo "export GRIND_LAB_PYTHON=$PWD/../envs/rclab/bin/python" >> env.local.sh
+```
+
+In `.venv-lerobot`, torch has no kernels for the RTX 5090, so `deploy` runs the policy on the CPU. That takes a
+few milliseconds per step.
 
 ## Setup (once)
 
 ```sh
 git clone --recurse-submodules git@github.com:shailes-h/GRIND_real2sim.git && cd GRIND_real2sim
-git -C third_party/sam-3d-objects apply ../../patches/sam-3d-objects.patch
-pip install -e . pytest
-setup/harness.sh                                                   # writes env.local.sh
-GRIND_ISAACSIM6_PYTHON=/path/to/isaacsim6/bin/python setup/isaac.sh
-source env.local.sh
-export GRIND_PERCEPTION_PYTHON=/path/to/sam3-env/bin/python
+setup/harness.sh                                  # writes env.local.sh
+sudo bash grind/live/setup_host.sh                # CAN up on plug-in, serial access for the leaders
+source env.local.sh                               # sets OMNI_KIT_ACCEPT_EULA=YES as well
 ```
 
-## Video → scene
-
-**1. Get the episode** (~1 min)
+## 1. The rig and the GT episode
 
 ```sh
-python -m grind.data.extract bimanual-yam/000826                     # -> episodes/bimanual-yam/000826
+.venv-live/bin/python -m grind.live.identify --out runs/live/rig            # names arms, cameras, leaders (moves each arm ~5 cm)
+.venv-lerobot/bin/python -m grind.live.commands runs/live/rig/rig.json --task "plug the usb" --root datasets/live/usb_plug
 ```
 
-**2. Build the scene** (~30–90 min; times for 1× RTX 5090)
+`commands` prints three commands, which you run yourself:
+- the follower servers;
+- the teleoperated recording: `grind.live.record`, which keeps going through dropped leader replies and late camera frames;
+- its replay.
+
+## 2. Measure the scene (no calibration step, no grasping)
 
 ```sh
-python -m grind.pipeline run episodes/bimanual-yam/000826
+python -m grind.live.calibrate datasets/live/usb_plug --rig runs/live/rig/rig.json --out runs/live/rig
+.venv-lerobot/bin/python -m grind.live.scan --centre 0.26 -0.25 --axis-deg -104 --out runs/live/scan/hub
+.venv-lerobot/bin/python -m grind.live.snapshot --out runs/live/scan/top_now.npz
+python -m grind.tasks.plug_usb.measure --dataset datasets/live/usb_plug --top-now runs/live/scan/top_now.npz \
+    --scans runs/live/scan/hub --out runs/live/scenes/plug_usb
+python -m grind.tasks.plug_usb.build --dataset datasets/live/usb_plug --out runs/live/scenes/plug_usb
 ```
 
-| Stage | What it does | Time |
-|---|---|---|
-| calibrate | camera poses and robot placement from the robot's outline | ~6 min |
-| objects | AI agents build each object model, best of several attempts kept | ~20–60 min |
-| layout | places objects and table at metric scale | ~11 min (incl. masks) |
-| replay | physics replay of the recorded motion, scored against the video | ~2 min |
-| render + compare | path-traced cameras and side-by-side, only if the replay is accepted | ~15 min |
+| Step | What it does |
+|---|---|
+| calibrate | Registers the arms' posed URDF meshes to the top camera's depth over the recording. This gives the top camera's pose and the right arm's base relative to the left. |
+| scan | One arm moves its wrist D405 around the object, staying 5 cm above it, and keeps RGB-D and joint states. Every move is planned and checked by `grind.live.robot`. Add `--dry-run` to plan without moving. |
+| snapshot | Takes top-camera frames of the scene as it is now. |
+| measure | Reads the hub's size from the scans (table and top-face planes, switch and port features). Fits its pose in the top images of the episode's start and end and of now. Corrects the wrist-camera mounts. |
+| build | Writes `scene.json`: table, hub pose, cameras, robot start, the GT trajectory and assets. Pure Python. |
 
-To go faster:
-- `--attempts N`: builds per object (default 4); more = fewer failed rounds
-- `--agents N`: agents at once (default 8)
-- `--gpus 0,1,…` and `--memory-gb N`: use more GPUs / RAM
-- `--jobs N` with several episodes: run them side by side
-- `--render all`: render even a rejected replay
-
-**3. Look at the result**
-
-- Side by side: `runs/replay/000826/side_by_side_head_image.mp4` (also `_left_`, `_right_`)
-- Interactive (opens the Isaac Sim window and replays in real time):
+## 3. GT replay: success in simulation
 
 ```sh
-OMNI_KIT_ACCEPT_EULA=YES $GRIND_ISAACSIM6_PYTHON -m grind.sim.replay episodes/bimanual-yam/000826 \
-    --out runs/replay/000826-gui --corrections scenes/bimanual-yam/000826/replay.json --gui
+$GRIND_LAB_PYTHON -m grind.tasks.plug_usb.replay runs/live/scenes/plug_usb/scene.json \
+    --out runs/live/scenes/plug_usb/replay --expert-from 55 --num-envs 8 --states --video
+python -m grind.tasks.plug_usb.compare runs/live/scenes/plug_usb/replay --dataset datasets/live/usb_plug
 ```
+
+The replay works as follows:
+- The arms follow the recorded joint commands through the real servo gains. Where the real arm pressed (the left gripper holding the hub down), the simulated one presses as hard.
+- The teleoperator found the port again by searching around the real hub. The simulated hub is a few millimetres off, so that search misses. From 55 s on, a scripted inserter (`expert.py`) takes the right arm until the recorded release.
+- It writes:
+  - `replay.json`, the task state per frame plus when the plug came out and when it was seated;
+  - `states.npz`, every frame's simulator state from a copy that succeeded. These are the reset states for training.
+- With `--video` it also renders the three cameras, and `compare` lays them beside the real ones in `side_by_side.mp4` / `.png`.
+
+On the first rig: the plug comes out at 35 s and is reseated at 61 s. Success comes at 82 s in half of the
+copies; GPU physics is not bit-exact, so the copies differ. The simulated hub ends within 1 cm of the real hub's
+final pose.
+
+## 4. Train in simulation
+
+```sh
+$GRIND_LAB_PYTHON -m grind.tasks.plug_usb.train runs/live/scenes/plug_usb/scene.json --num-envs 2048 \
+    --demo runs/live/scenes/plug_usb/replay/states.npz --out runs/live/policies/plug_usb/teacher
+$GRIND_LAB_PYTHON -m grind.tasks.plug_usb.evaluate runs/live/scenes/plug_usb/scene.json \
+    --teacher runs/live/policies/plug_usb/teacher/model_1499.pt --num-envs 512
+$GRIND_LAB_PYTHON -m grind.tasks.plug_usb.distill runs/live/scenes/plug_usb/scene.json \
+    --teacher runs/live/policies/plug_usb/teacher/model_1499.pt --num-envs 256 \
+    --demo runs/live/scenes/plug_usb/replay/states.npz --out runs/live/policies/plug_usb/student
+$GRIND_LAB_PYTHON -m grind.tasks.plug_usb.evaluate runs/live/scenes/plug_usb/scene.json \
+    --student runs/live/policies/plug_usb/student/export --num-envs 64
+```
+
+**Teacher**
+- PPO on privileged state: joints, hub, plug and task progress.
+- Actions are joint-target steps of at most 0.03 rad per arm joint at 30 Hz, plus the gripper openings.
+- Each episode starts either at the recorded start, with the hub moved ±2 cm and ±10°, or at a GT replay state.
+- Randomised per episode: the hub's pose and the plug's retention force (4–12 N).
+- The reward follows the task's phases:
+  1. reach and pull out;
+  2. bring the tip over a port, aligned, and push it down;
+  3. open both grippers.
+
+  Each phase pays more than the one before, success pays most, and the first success adds a bonus.
+- 2048 copies run at about 8.8k policy steps/s (70k physics steps/s, 240 Hz physics). One PPO iteration takes about 7.5 s.
+
+**Student**
+- Sees only what the real robot has:
+  - the top and both wrist cameras, rendered at their measured poses and lenses at 128 × 96, with colour, brightness and noise randomised;
+  - joint angles and velocities;
+  - its last targets;
+  - the time.
+- Network: one small CNN per camera, then an MLP.
+- Learns the teacher's actions in its own rollouts (DAgger).
+- `export/` holds `student_jit.pt` and `policy.json`, which is everything `deploy` needs.
+
+## 5. Deploy on the real robot
+
+Before each run:
+- the follower servers are running;
+- the scene is reset: the plug in its start port, the hub where the recording started it;
+- someone is at the e-stop.
+
+```sh
+.venv-lerobot/bin/python -m grind.live.deploy runs/live/policies/plug_usb/student/export \
+    --scene runs/live/scenes/plug_usb/scene.json --out runs/live/deploy [--dry-run]
+```
+
+How a run goes:
+- **Start.** The arms move slowly to the start pose (planned and checked). The policy then runs at 30 Hz for the training episode's length.
+- **Checks on every target before it is sent:**
+  - joint limits;
+  - links above the table;
+  - arms apart;
+  - fingertips at least 4 mm above the table.
+- **Stops.** The run stops and holds position if an arm lags its target by more than 0.25 rad or a joint torque passes its limit.
+- **Dry run.** `--dry-run` runs the cameras and the policy without moving after the start pose.
+- **Logs.** States, actions, commands and torques at 30 Hz, and images at 4 Hz, go to `runs/live/deploy/<time>/`.
+
+## 6. Close the loop
+
+A failed real run shows where the simulation is wrong. Update the scene and train again from the last
+checkpoint (`train --resume`), for example:
+- the hub's pose: `snapshot` + `measure`;
+- the gripper's real opening offset;
+- the plug's retention force;
+- the camera appearance.
 
 ## Tests
 
 ```sh
-$GRIND_HARNESS_PYTHON -m pytest -q
+$GRIND_HARNESS_PYTHON -m pytest -q      # the Isaac Lab test runs when $GRIND_LAB_PYTHON and a built scene exist
 ```
 
-Version history: `git tag -n`.
+The earlier offline pipeline (dataset video → Isaac Sim 6.1 scene, `grind.pipeline`) is still in the code. It is
+not part of this workflow. Version history: `git tag -n`.
