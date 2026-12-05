@@ -103,7 +103,7 @@ def pair_leaders(ports: list[str], timeout_s: float = 120.0) -> dict[str, str]:
 
 
 class Cameras:
-    """Every RealSense on the bus, colour stream only."""
+    """Every RealSense on the bus, colour and depth at the 640x480 the recordings use."""
 
     def __init__(self):
         import pyrealsense2 as rs
@@ -113,6 +113,7 @@ class Cameras:
             config = rs.config()
             config.enable_device(serial)
             config.enable_stream(rs.stream.color, 640, 480, rs.format.rgb8, 30)
+            config.enable_stream(rs.stream.depth, 640, 480, rs.format.z16, 30)
             pipe = rs.pipeline()
             pipe.start(config)
             self.pipes[serial], self.models[serial] = pipe, name
@@ -120,15 +121,25 @@ class Cameras:
             self.grab()
 
     def intrinsics(self) -> dict[str, dict]:
-        """Factory colour intrinsics and depth scale of every camera, at the 640x480 the recordings use."""
+        """Factory intrinsics of every camera at the 640x480 the recordings use: colour (top level), depth (`depth`),
+        the depth scale and the depth-to-colour transform.  Recorded depth images are not aligned to colour."""
         import pyrealsense2 as rs
+
+        def lens(stream):
+            i = stream.as_video_stream_profile().get_intrinsics()
+            return dict(width=i.width, height=i.height, fx=i.fx, fy=i.fy, cx=i.ppx, cy=i.ppy, model=str(i.model),
+                        coeffs=list(i.coeffs))
+
         out = {}
         for serial, pipe in self.pipes.items():
             profile = pipe.get_active_profile()
-            i = profile.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics()
-            depth = profile.get_device().first_depth_sensor().get_depth_scale()
-            out[serial] = dict(width=i.width, height=i.height, fx=i.fx, fy=i.fy, cx=i.ppx, cy=i.ppy,
-                               model=str(i.model), coeffs=list(i.coeffs), depth_scale_m=depth)
+            color, depth = profile.get_stream(rs.stream.color), profile.get_stream(rs.stream.depth)
+            e = depth.get_extrinsics_to(color)
+            T = np.eye(4)
+            T[:3, :3] = np.array(e.rotation).reshape(3, 3).T        # librealsense stores it column-major
+            T[:3, 3] = e.translation
+            out[serial] = dict(**lens(color), depth=lens(depth), depth_to_color=T.round(6).tolist(),
+                               depth_scale_m=profile.get_device().first_depth_sensor().get_depth_scale())
         return out
 
     def grab(self) -> dict[str, np.ndarray]:
@@ -216,8 +227,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--dry-run", action="store_true", help="find and survey only, move nothing")
+    parser.add_argument("--refresh-intrinsics", action="store_true", help="only rewrite the camera intrinsics of rig.json")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
+    if args.refresh_intrinsics:
+        rig = json.loads((args.out / "rig.json").read_text())
+        cameras = Cameras()
+        rig["intrinsics"] = cameras.intrinsics()
+        cameras.close()
+        (args.out / "rig.json").write_text(json.dumps(rig, indent=1))
+        return
 
     channels = can_interfaces()
     print("CAN up:", channels)

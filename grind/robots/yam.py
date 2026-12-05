@@ -24,8 +24,12 @@ TOP_CAMERA_LINK = "top_camera"        # optical frame of the head camera in the 
 
 
 class YamStation:
-    def __init__(self, urdf_path: Path | str | None = None, right_base_offset=(0.0, 0.0, 0.0), right_base_yaw: float = 0.0):
+    def __init__(self, urdf_path: Path | str | None = None, right_base_offset=(0.0, 0.0, 0.0), right_base_yaw: float = 0.0,
+                 right_transform=None):
         self.urdf = Urdf(urdf_path or ensure_sim_urdf())
+        # a full 4x4 station-frame transform of the right arm's links (e.g. `grind.live.calibrate`); replaces
+        # offset and yaw when given
+        self.right_transform = None if right_transform is None else np.asarray(right_transform, float)
         self.right_base_offset = np.asarray(right_base_offset, float)   # m, added to the model's right arm position
         self.right_base_yaw = float(right_base_yaw)                     # rad, turn of the right arm about its base's z
         # the gripper is one mechanism: joint7 drives a finger, joint8 mirrors it through the URDF mimic tag
@@ -59,6 +63,8 @@ class YamStation:
 
     def right_base_turn(self) -> np.ndarray:
         """4x4 station-frame transform applied to every right-arm link: yaw about the model's right base, then offset."""
+        if self.right_transform is not None:
+            return self.right_transform
         origin = self.right_base_origin
         c, s = np.cos(self.right_base_yaw), np.sin(self.right_base_yaw)
         D = np.eye(4)
