@@ -331,6 +331,21 @@ class PlugUsbEnv(DirectRLEnv):
         q = self.hub.data.body_quat_w.torch[:, self.plug_body]
         return p + quat_apply(q, self.plug_grip.expand(len(p), 3)) - self.scene.env_origins
 
+    def poses_in_hub(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Positions (N, 3, 3) and xyzw quaternions (N, 3, 4) in the hub frame of the left flange, the right
+        flange and the plug."""
+        from isaaclab.utils.math import quat_apply_inverse, quat_conjugate, quat_mul
+        hub_p = self.hub.data.body_pos_w.torch[:, self.hub_body]
+        hub_q = self.hub.data.body_quat_w.torch[:, self.hub_body]
+        p = torch.cat([self.robot.data.body_pos_w.torch[:, self.flange_ids],
+                       self.hub.data.body_pos_w.torch[:, [self.plug_body]]], 1)
+        q = torch.cat([self.robot.data.body_quat_w.torch[:, self.flange_ids],
+                       self.hub.data.body_quat_w.torch[:, [self.plug_body]]], 1)
+        hq = hub_q[:, None].expand(-1, 3, -1).reshape(-1, 4)
+        rel_p = quat_apply_inverse(hq, (p - hub_p[:, None]).reshape(-1, 3)).reshape(-1, 3, 3)
+        rel_q = quat_mul(quat_conjugate(hq), q.reshape(-1, 4)).reshape(-1, 3, 4)
+        return rel_p, rel_q
+
     def gripper_opening(self) -> torch.Tensor:
         q = self.robot.data.joint_pos.torch
         return torch.stack([q[:, self.finger_ids[a][0]] for a in range(2)], 1) / self.stroke

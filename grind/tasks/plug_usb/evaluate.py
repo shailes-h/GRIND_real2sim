@@ -4,6 +4,8 @@
         --teacher runs/live/policies/plug_usb/teacher/model_1499.pt [--num-envs 512] [--video out.npz]
     $GRIND_LAB_PYTHON -m grind.tasks.plug_usb.evaluate runs/live/scenes/plug_usb/scene.json \
         --student runs/live/policies/plug_usb/student/export [--num-envs 64]
+    $GRIND_LAB_PYTHON -m grind.tasks.plug_usb.evaluate runs/live/scenes/plug_usb/scene.json \
+        --expert runs/live/scenes/plug_usb/replay/replay.json
 
 Runs one episode in every copy (deterministic actions) and reports the share that reach success (plug seated in a
 port after having been out, both grippers open), how many got the plug out, and when.
@@ -21,6 +23,7 @@ def main():
     who = ap.add_mutually_exclusive_group(required=True)
     who.add_argument("--teacher", type=Path, help="PPO checkpoint (grind.tasks.plug_usb.train)")
     who.add_argument("--student", type=Path, help="export folder (grind.tasks.plug_usb.distill)")
+    who.add_argument("--expert", type=Path, help="replay.json of the ground truth: the scripted expert (expert.Plugger)")
     ap.add_argument("--num-envs", type=int, default=256)
     ap.add_argument("--no-randomise", action="store_true", help="the hub exactly where the recording started it")
     ap.add_argument("--out", type=Path, help="write the result here (json)")
@@ -37,8 +40,13 @@ def main():
     if args.no_randomise:
         cfg.hub_xy_noise = cfg.hub_yaw_noise = 0.0
     env = PlugUsbEnv(cfg)
+    plugger = None
     if args.teacher:
         policy = teacher_policy(args.teacher, env)
+    elif args.expert:
+        from .expert import Plugger
+        plugger = Plugger(env, json.loads(args.expert.read_text()))
+        policy = lambda obs: plugger.act()
     else:
         spec = json.loads((args.student / "policy.json").read_text())
         net = torch.jit.load(str(args.student / "student_jit.pt"), map_location=env.device)
@@ -52,13 +60,17 @@ def main():
         with torch.no_grad():
             action = policy(obs)
         obs, _, terminated, truncated, _ = env.step(action)
+        if plugger is not None:
+            plugger.reset(terminated | truncated)
+            if k % 60 == 0:
+                print(f"t {k / 30:4.1f}s phases {torch.bincount(plugger.phase, minlength=6).tolist()}", flush=True)
         t = (k + 1) / 30.0
         out_t = torch.where(torch.isnan(out_t) & env.was_out & ~done, torch.full_like(out_t, t), out_t)
         success_t = torch.where(torch.isnan(success_t) & env.success & ~done, torch.full_like(success_t, t), success_t)
         done |= terminated | truncated
     result = dict(envs=n, success=float((~torch.isnan(success_t)).float().mean()), plug_out=float((~torch.isnan(out_t)).float().mean()),
                   median_success_s=float(success_t[~torch.isnan(success_t)].median()) if (~torch.isnan(success_t)).any() else None,
-                  policy=str(args.teacher or args.student), randomised=not args.no_randomise)
+                  policy=str(args.teacher or args.student or args.expert), randomised=not args.no_randomise)
     print(json.dumps(result, indent=1))
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)

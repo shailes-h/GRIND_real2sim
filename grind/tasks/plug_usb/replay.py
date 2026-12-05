@@ -7,7 +7,8 @@ real arms and off on the simulated links), so where the real arm pressed on some
 the hub down by pressing on it) the simulated one presses as hard; a gripper closed on an object likewise
 squeezes it.  `--arms state` follows the recorded positions instead.  Writes replay.json: per frame the plug's
 lateral offset from its nearest port, insertion depth, tilt, whether it is out / seated, the grippers' openings,
-and the hub pose; and the summary: when the plug first came out, when it was seated again, whether the episode
+the hub pose, and the poses of both flanges and the plug in the hub frame (`in_hub`, rows of xyz + xyzw); and
+the summary: when the plug first came out, when it was seated again, whether the episode
 ends in success, and per copy how it ended.  With `--states`, also states.npz: every frame's full simulator
 state (`PlugUsbEnv.snapshot`) of a copy that succeeded, the reset states of training.
 
@@ -128,7 +129,8 @@ def main():
         frames.append(dict(t=k / fps, lateral_mm=float(s["lateral"][0]) * 1000, depth_mm=float(s["depth"][0]) * 1000,
                            tilt_deg=float(np.degrees(float(s["tilt"][0]))), port=int(s["port"][0]), out=bool(s["out"][0]),
                            seated=bool(s["seated"][0]), success=bool(env.success[0]), grippers=env.gripper_opening()[0].tolist(), hub=hub.tolist(),
-                           plug=s["rel"][0].tolist(), tcp=env.tcp()[0].tolist(), grip=env.plug_grip_point()[0].tolist()))
+                           plug=s["rel"][0].tolist(), tcp=env.tcp()[0].tolist(), grip=env.plug_grip_point()[0].tolist(),
+                           in_hub=torch.cat(env.poses_in_hub(), 2)[0].tolist()))     # left flange, right flange, plug
         if k % 150 == 0:
             f = frames[-1]
             if expert is not None and k >= expert_from:
