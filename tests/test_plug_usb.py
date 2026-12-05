@@ -66,6 +66,13 @@ def test_plug_fits_its_port_with_play():
     assert assets.SHELL[2] < assets.PORT_CAVITY[2]
 
 
+def test_shell_is_chamfered_at_the_front_only():
+    pts = assets.shell_points()
+    front, back = pts[pts[:, 2] == 0], pts[pts[:, 2] == assets.SHELL[2]]
+    assert np.allclose(np.abs(back[:, :2]).max(0), np.array(assets.SHELL[:2]) / 2)
+    assert np.allclose(np.abs(front[:, :2]).max(0), np.array(assets.SHELL[:2]) / 2 - assets.SHELL_CHAMFER)
+
+
 def test_cable_shape_reaches_the_start_port():
     target = assets.port_pose(HUB["plug_port"])
     angles = assets.solve_cable(target)

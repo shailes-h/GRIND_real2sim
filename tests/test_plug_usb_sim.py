@@ -1,0 +1,22 @@
+"""The plug_usb Isaac Lab scene loads, stays stable, and starts with the plug seated (needs $GRIND_LAB_PYTHON and a
+built scene: `python -m grind.tasks.plug_usb.build`)."""
+import json
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+SCENE = Path("runs/live/scenes/plug_usb/scene.json")
+LAB = os.environ.get("GRIND_LAB_PYTHON")
+
+
+@pytest.mark.skipif(not LAB or not SCENE.exists(), reason="needs Isaac Lab ($GRIND_LAB_PYTHON) and a built plug_usb scene")
+def test_replay_start_is_stable_with_the_plug_seated(tmp_path):
+    env = dict(os.environ, OMNI_KIT_ACCEPT_EULA="YES")
+    subprocess.run([LAB, "-m", "grind.tasks.plug_usb.replay", str(SCENE), "--out", str(tmp_path), "--end", "3",
+                    "--num-envs", "4"], check=True, env=env, capture_output=True, timeout=900)
+    frames = json.loads((tmp_path / "replay.json").read_text())["frames"]
+    assert all(f["seated"] and f["port"] == 6 for f in frames)
+    hub = [f["hub"] for f in frames]
+    assert max(abs(a - b) for a, b in zip(hub[0], hub[-1])) < 0.002          # the hub rests where it was put

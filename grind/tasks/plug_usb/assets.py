@@ -33,12 +33,15 @@ from .measure import HUB, model_features
 PORT_CAVITY = (0.0125, 0.0052, 0.013)   # m, USB-A receptacle opening (x along the hub, y across) and depth
 SHELL = (0.0120, 0.0045, 0.012)         # m, USB-A plug shell
 BODY = (0.0155, 0.0080, 0.022)          # m, moulded plug body behind the shell
+SHELL_CHAMFER = 0.0006                  # m, per side at the shell's front edge
+SHELL_CHAMFER_DEPTH = 0.0012            # m
 SWITCH = (0.0145, 0.0100, 0.0015)       # m, rocker switch: footprint and height above the top face
 CABLE_LENGTH = 0.38                     # m, from the hub's end to the plug body (top image of the first rig)
 CABLE_RADIUS = 0.0018                   # m
 CABLE_SEGMENTS = 8
 HUB_MASS = 0.075                        # kg
 PLUG_MASS = 0.008
+BEND_LIMIT_DEG = 170.0                  # each cable hinge; the cable folds back on itself beyond
 CABLE_MASS = 0.012                      # whole cable
 EXIT = np.array([-HUB["size"][0] / 2, 0.0, HUB["size"][2] / 2])   # where the cable leaves the hub, hub frame
 
@@ -166,6 +169,37 @@ def _box(stage, path, centre, size, colour, collide=True):
     return cube
 
 
+def shell_points() -> np.ndarray:
+    """(12, 3) corners of the plug shell, plug frame: a box with its front edges chamfered by `SHELL_CHAMFER`
+    over the first `SHELL_CHAMFER_DEPTH` (real shells are rounded there), which is what lets a plug a few tenths
+    of a millimetre off the port's axis slide in instead of catching on the rim."""
+    w, t, h = SHELL
+    c = SHELL_CHAMFER
+    rect = lambda a, b, z: [(x, y, z) for x in (-a / 2, a / 2) for y in (-b / 2, b / 2)]
+    return np.array(rect(w - 2 * c, t - 2 * c, 0.0) + rect(w, t, SHELL_CHAMFER_DEPTH) + rect(w, t, h))
+
+
+def _convex(stage, path, points, colour):
+    """A convex collision mesh (the hull of `points`) with matching visual faces."""
+    from pxr import Gf, UsdGeom, UsdPhysics
+    from scipy.spatial import ConvexHull
+    hull = ConvexHull(points)
+    faces = []
+    for simplex, eq in zip(hull.simplices, hull.equations):      # outward winding
+        a, b, c = points[simplex]
+        if np.dot(np.cross(b - a, c - a), eq[:3]) < 0:
+            simplex = simplex[[0, 2, 1]]
+        faces.append(simplex)
+    mesh = UsdGeom.Mesh.Define(stage, path)
+    mesh.CreatePointsAttr([Gf.Vec3f(*map(float, q)) for q in points])
+    mesh.CreateFaceVertexCountsAttr([3] * len(faces))
+    mesh.CreateFaceVertexIndicesAttr([int(i) for f in faces for i in f])
+    mesh.CreateDisplayColorAttr([Gf.Vec3f(*colour)])
+    UsdPhysics.CollisionAPI.Apply(mesh.GetPrim())
+    UsdPhysics.MeshCollisionAPI.Apply(mesh.GetPrim()).CreateApproximationAttr("convexHull")
+    return mesh
+
+
 def _set_pose(prim, T):
     from pxr import Gf, UsdGeom
     xf = UsdGeom.Xformable(prim)
@@ -200,8 +234,8 @@ def _revolute(stage, path, body0, body1, T0, T1, axis):
         q = Rotation.from_matrix(T[:3, :3]).as_quat()
         local_pos(Gf.Vec3f(*map(float, T[:3, 3])))
         local_rot(Gf.Quatf(float(q[3]), float(q[0]), float(q[1]), float(q[2])))
-    j.CreateLowerLimitAttr(-120.0)
-    j.CreateUpperLimitAttr(120.0)
+    j.CreateLowerLimitAttr(-BEND_LIMIT_DEG)
+    j.CreateUpperLimitAttr(BEND_LIMIT_DEG)
     return j
 
 
@@ -287,10 +321,15 @@ def build_hub_assembly(out: Path, start_port: int = HUB["plug_port"]) -> dict:
     fixed.CreateLocalRot0Attr(Gf.Quatf(float(q[3]), float(q[0]), float(q[1]), float(q[2])))
     fixed.CreateLocalPos1Attr(Gf.Vec3f(0, 0, 0))
     fixed.CreateLocalRot1Attr(Gf.Quatf(1, 0, 0, 0))
-    shell = _box(stage, "/hub_assembly/plug/shell", [0, 0, SHELL[2] / 2], SHELL, (0.75, 0.75, 0.78))
+    shell = _convex(stage, "/hub_assembly/plug/shell", shell_points(), (0.75, 0.75, 0.78))
     body = _box(stage, "/hub_assembly/plug/body", [0, 0, SHELL[2] + BODY[2] / 2], BODY, (0.8, 0.8, 0.8))
     for prim in (shell, body):
         bind(prim.GetPrim(), plastic)
+    # self-collision is on (the plug must collide with its own hub), so bodies that touch at a joint are filtered
+    touching = [("hub", "cable_0")] + [(f"cable_{k}", f"cable_{k + 1}") for k in range(CABLE_SEGMENTS - 1)] + \
+               [(f"cable_{CABLE_SEGMENTS - 2}", "plug"), (f"cable_{CABLE_SEGMENTS - 1}", "plug")]
+    for a, b in touching:
+        UsdPhysics.FilteredPairsAPI.Apply(stage.GetPrimAtPath(f"/hub_assembly/{a}")).CreateFilteredPairsRel().AddTarget(f"/hub_assembly/{b}")
     # small contact offsets: the shell has 0.25-0.35 mm of play in its port
     for prim in stage.Traverse():
         if prim.HasAPI(UsdPhysics.CollisionAPI):
@@ -314,6 +353,9 @@ def _rot(axis: str, angle: float) -> np.ndarray:
     return T
 
 
+LINK_PAINT = dict(black=(0.03, 0.03, 0.035, 1.0), white=(0.85, 0.85, 0.85, 1.0), silver=(0.45, 0.47, 0.49, 1.0))
+
+
 def build_robot_urdf(out: Path, calibration: dict) -> Path:
     """Station URDF with the calibrated right base and no finger mimic."""
     src = ensure_sim_urdf()
@@ -331,6 +373,20 @@ def build_robot_urdf(out: Path, calibration: dict) -> Path:
         mimic = joint.find("mimic")
         if mimic is not None:
             joint.remove(mimic)
+    # the vendor's colours are CAD placeholders: paint the links like the real arms (black housings, white upper
+    # arm and forearm tubes, silver camera bodies), since the cameras of the vision policy see them
+    for m in robot.findall("material"):
+        robot.remove(m)
+    for k, (name, rgba) in enumerate(LINK_PAINT.items()):
+        m = ET.Element("material", name=name)
+        ET.SubElement(m, "color", rgba=" ".join(map(str, rgba)))
+        robot.insert(k, m)
+    for link in robot.findall("link"):
+        paint = "white" if link.get("name").endswith(("link2", "link3")) else "silver" if link.get("name").endswith("camera") else "black"
+        for m in link.iter("material"):
+            m.attrib = dict(name=paint)
+            for child in list(m):
+                m.remove(child)
     # mesh paths stay valid relative to the new location
     for mesh in robot.iter("mesh"):
         path = (src.parent / mesh.get("filename")).resolve()

@@ -1,0 +1,487 @@
+"""Isaac Lab environment of the plug_usb scene: the bimanual YAM, the table, the USB hub with its cable and plug.
+
+Built from scene.json (`grind.tasks.plug_usb.build`).  Many copies run side by side on the GPU.
+
+Success (the task's definition, same in every use: replay, reward, evaluation): the plug is seated in one of
+the hub's USB-A ports and neither gripper holds anything.  Seated: the shell tip within `SEAT_LATERAL` of the
+port axis, within `SEAT_DEPTH` of the bottom of its insertion, and the plug axis within `SEAT_TILT` of the
+port axis.  When an episode starts with the plug in a port, it must first come out (`was_out`): the tip
+more than `OUT_HEIGHT` above the top face.
+
+Control is the real robot's: joint position targets for six joints per arm through a PD servo with the real
+gains (gravity is compensated on the real arm and switched off on the simulated links), and a gripper
+opening in [0, 1] driving both fingers.  The policy acts at 30 Hz like the recordings.
+
+Episodes start at the recorded start (hub pose randomised by `HUB_XY_NOISE`, `HUB_YAW_NOISE`) or, with a
+`demo_path`, at a state of the ground-truth replay (`grind.tasks.plug_usb.replay --states`), so every phase of
+the task is met from the start of training.  Reward, by phase: reach the plug and pull it out; once out, bring
+the shell tip over a port and push it in, aligned; once seated, open both grippers.  Each later phase earns
+more per step than any earlier one, and success adds `SUCCESS_BONUS` and ends the episode.
+"""
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+
+import torch
+
+import isaaclab.sim as sim_utils
+from isaaclab.actuators import ImplicitActuatorCfg
+from isaaclab.assets import Articulation, ArticulationCfg, AssetBaseCfg
+from isaaclab.envs import DirectRLEnv, DirectRLEnvCfg
+from isaaclab.scene import InteractiveSceneCfg
+from isaaclab.sim import SimulationCfg
+from isaaclab.sim.converters import UrdfConverterCfg
+from isaaclab.utils import configclass
+from isaaclab_physx.physics import PhysxCfg
+from isaaclab_physx.sim.schemas import PhysxArticulationCfg, PhysxCollisionCfg, PhysxRigidBodyCfg
+
+SEAT_LATERAL = 0.0015          # m
+SEAT_DEPTH = 0.003             # m
+SEAT_TILT = math.radians(8.0)
+OUT_HEIGHT = 0.003             # m, shell tip above the hub's top face
+RELEASED = 0.35                # gripper opening above which a gripper counts as released (1 = open; holding the plug: 0.17)
+
+ARM_KP = (80.0, 80.0, 80.0, 10.0, 10.0, 10.0)      # N m/rad, the real controller (i2rt yam_v1.yml)
+ARM_KD = (5.0, 5.0, 5.0, 1.5, 1.5, 1.5)
+ARM_EFFORT = (28.0, 28.0, 28.0, 10.0, 10.0, 10.0)  # N m, motor command ranges
+# The real gripper is a stiff position servo whose force is capped at 50 N: 0.0056 of the opening (0.5 mm)
+# of squeeze already saturates it (`grind.sim.control.CLAMP_MARGIN`).  So: a stiff finger drive capped at 50 N.
+FINGER_KP, FINGER_KD, FINGER_FORCE = 1.0e5, 100.0, 50.0   # N/m, N s/m, N
+PAD_FRICTION = (1.0, 0.8)      # static, dynamic: knurled flexible-filament fingertips (`grind.sim.control`)
+CABLE_KP, CABLE_KD = 0.004, 0.0004                 # N m/rad: a soft USB cable's bending stiffness per joint
+CABLE_ARMATURE = 1e-5          # kg m^2 per cable hinge: conditions the chain of light bodies
+
+HUB_XY_NOISE = 0.02            # m, half-range of the hub's start position around the measured one
+HUB_YAW_NOISE = math.radians(10.0)
+DEMO_FRACTION = 0.5            # of resets that start from a ground-truth replay state (when given)
+SUCCESS_BONUS = 50.0
+REACH_SCALE = 0.03             # m
+
+FLANGE_T_TCP = ((0.0, -1.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 1.0, 0.14465), (0.0, 0.0, 0.0, 1.0))
+
+
+def yaw_quat_xyzw(yaw: float) -> tuple[float, float, float, float]:
+    return (0.0, 0.0, math.sin(yaw / 2), math.cos(yaw / 2))
+
+
+def load_scene(path: Path | str) -> dict:
+    return json.loads(Path(path).read_text())
+
+
+def robot_cfg(scene: dict) -> ArticulationCfg:
+    start = scene["robot"]["start_state"]
+    stroke = scene["robot"]["finger_stroke"]
+    joint_pos = {}
+    for a, arm in enumerate(("left", "right")):
+        for i in range(6):
+            joint_pos[f"{arm}_joint{i + 1}"] = start[7 * a + i]
+        joint_pos[f"{arm}_joint[78]"] = min(max(start[7 * a + 6], 0.0), 1.0) * stroke
+    kp = {f".*_joint{i + 1}": ARM_KP[i] for i in range(6)}
+    kd = {f".*_joint{i + 1}": ARM_KD[i] for i in range(6)}
+    effort = {f".*_joint{i + 1}": ARM_EFFORT[i] for i in range(6)}
+    return ArticulationCfg(
+        prim_path="{ENV_REGEX_NS}/Robot",
+        spawn=sim_utils.UrdfFileCfg(
+            asset_path=scene["robot"]["urdf"],
+            usd_dir=str(Path(scene["assets"]["hub_assembly"]).parent / "robot_usd"),
+            fix_base=True,
+            fix_root_link=True,             # a reduced-coordinate fixed base (else PhysX keeps a floating root held by a joint)
+            merge_fixed_joints=False,
+            collision_type="Convex Hull",
+            joint_drive=UrdfConverterCfg.JointDriveCfg(gains=UrdfConverterCfg.JointDriveCfg.PDGainsCfg(stiffness=0.0, damping=0.0)),
+            rigid_props=PhysxRigidBodyCfg(disable_gravity=True, max_depenetration_velocity=1.0),
+            articulation_props=PhysxArticulationCfg(enabled_self_collisions=False, solver_position_iteration_count=16,
+                                                    solver_velocity_iteration_count=1),
+            collision_props=PhysxCollisionCfg(contact_offset=0.002, rest_offset=0.0),
+        ),
+        init_state=ArticulationCfg.InitialStateCfg(pos=(0.0, 0.0, 0.0), rot=(0.0, 0.0, 0.0, 1.0), joint_pos=joint_pos),
+        actuators=dict(
+            arm=ImplicitActuatorCfg(joint_names_expr=[".*_joint[1-6]"], stiffness=kp, damping=kd, effort_limit_sim=effort,
+                                    velocity_limit_sim=10.0, armature=0.01),
+            fingers=ImplicitActuatorCfg(joint_names_expr=[".*_joint[78]"], stiffness=FINGER_KP, damping=FINGER_KD,
+                                        effort_limit_sim=FINGER_FORCE, velocity_limit_sim=0.5),
+        ),
+    )
+
+
+def hub_cfg(scene: dict) -> ArticulationCfg:
+    h = scene["hub"]
+    joint_pos = {}
+    for k, (a, b) in enumerate(scene["cable"]["start_angles"]):
+        joint_pos[f"bend_y_{k}"], joint_pos[f"bend_z_{k}"] = a, b
+    return ArticulationCfg(
+        prim_path="{ENV_REGEX_NS}/Hub",
+        spawn=sim_utils.UsdFileCfg(
+            usd_path=scene["assets"]["hub_assembly"],
+            rigid_props=PhysxRigidBodyCfg(max_depenetration_velocity=0.5, solver_position_iteration_count=32),
+            articulation_props=PhysxArticulationCfg(enabled_self_collisions=True, solver_position_iteration_count=32,
+                                                    solver_velocity_iteration_count=1),
+        ),
+        init_state=ArticulationCfg.InitialStateCfg(pos=(h["x"], h["y"], scene["table_z"]), rot=yaw_quat_xyzw(h["yaw"]),
+                                                   joint_pos=joint_pos),
+        actuators=dict(cable=ImplicitActuatorCfg(joint_names_expr=["bend_.*"], stiffness=CABLE_KP, damping=CABLE_KD)),
+    )
+
+
+@configclass
+class PlugUsbSceneCfg(InteractiveSceneCfg):
+    light = AssetBaseCfg(prim_path="/World/light", spawn=sim_utils.DomeLightCfg(intensity=550.0, color=(1.0, 0.97, 0.92)))
+
+
+@configclass
+class PlugUsbEnvCfg(DirectRLEnvCfg):
+    scene_path: str = "runs/live/scenes/plug_usb/scene.json"
+    decimation = 8
+    episode_length_s = 20.0
+    action_space = 14
+    observation_space = 1           # set from the scene in `make_cfg`
+    state_space = 0
+    action_scale = 0.03             # rad per step at |action| = 1 (0.9 rad/s at 30 Hz; the teleop's p99 is 0.4-1.1)
+    demo_path: str | None = None    # states.npz of a ground-truth replay: reset states
+    demo_fraction: float = DEMO_FRACTION
+    hub_xy_noise: float = HUB_XY_NOISE
+    hub_yaw_noise: float = HUB_YAW_NOISE
+    finger_kp: float = FINGER_KP
+    finger_force: float = FINGER_FORCE
+    cable_armature: float = CABLE_ARMATURE
+    terminate_on_success: bool = True
+    sim: SimulationCfg = SimulationCfg(
+        dt=1 / 240,
+        gravity=(0.0, 0.0, -9.81),
+        physics=PhysxCfg(solver_type=1, max_position_iteration_count=32, max_velocity_iteration_count=1,
+                         bounce_threshold_velocity=0.2, gpu_max_rigid_contact_count=2**23, gpu_max_rigid_patch_count=2**22,
+                         gpu_collision_stack_size=2**27),
+    )
+    scene: PlugUsbSceneCfg = PlugUsbSceneCfg(num_envs=16, env_spacing=1.5, replicate_physics=True)
+
+
+IMAGE_SCALE = 0.2              # rendered images are the real 640 x 480 ones scaled by this (128 x 96)
+
+
+def _pose_xyzw(T) -> tuple[tuple, tuple]:
+    from scipy.spatial.transform import Rotation
+    import numpy as np
+    T = np.asarray(T, float)
+    return tuple(T[:3, 3].tolist()), tuple(Rotation.from_matrix(T[:3, :3]).as_quat().tolist())     # scipy: xyzw
+
+
+def camera_cfgs(scene: dict, scale: float = IMAGE_SCALE) -> dict:
+    """The rig's three cameras with their measured poses and intrinsics, rendered at `scale` of their size:
+    top (fixed over the table) and one on each wrist (moves with the flange)."""
+    from isaaclab.sensors import CameraCfg
+    cams = {}
+    for name, c in scene["cameras"].items():
+        w, h = round(c["width"] * scale), round(c["height"] * scale)
+        K = [c["fx"] * scale, 0.0, c["cx"] * scale, 0.0, c["fy"] * scale, c["cy"] * scale, 0.0, 0.0, 1.0]
+        if name == "top":
+            pos, rot = _pose_xyzw(c["T_station_cam"])
+            path = "{ENV_REGEX_NS}/top_rgb"
+        else:
+            pos, rot = (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0)      # follows its link: `PlugUsbEnv._move_wrist_cameras`
+            path = "{ENV_REGEX_NS}/" + name + "_rgb"
+        cams[name] = CameraCfg(prim_path=path, width=w, height=h, data_types=["rgb"], update_period=0.0,
+                               spawn=sim_utils.PinholeCameraCfg.from_intrinsic_matrix(K, w, h, clipping_range=(0.03, 3.0)),
+                               offset=CameraCfg.OffsetCfg(pos=pos, rot=rot, convention="ros"))
+    return cams
+
+
+OBSERVATIONS = 14 + 14 + 14 + 6 + 7 + 3 + 3 + 3 + 3 + 3 + 6       # see `PlugUsbEnv._get_observations`
+
+
+def make_cfg(scene_path: str, num_envs: int = 16, cameras: bool = False, **overrides) -> PlugUsbEnvCfg:
+    scene = load_scene(scene_path)
+    cfg = PlugUsbEnvCfg()
+    cfg.scene_path = scene_path
+    cfg.scene.num_envs = num_envs
+    cfg.scene.robot = robot_cfg(scene)
+    for k in ("finger_kp", "finger_force", "cable_armature"):
+        if k in overrides:
+            setattr(cfg, k, overrides[k])
+    cfg.scene.robot.actuators["fingers"].stiffness = cfg.finger_kp
+    cfg.scene.robot.actuators["fingers"].effort_limit_sim = cfg.finger_force
+    if "physics_dt" in overrides:             # keep the 30 Hz policy rate
+        cfg.sim.dt = overrides.pop("physics_dt")
+        cfg.decimation = round(1 / 30 / cfg.sim.dt)
+    cfg.scene.hub = hub_cfg(scene)
+    cfg.scene.hub.actuators["cable"].armature = cfg.cable_armature
+    cfg.scene.table = AssetBaseCfg(
+        prim_path="{ENV_REGEX_NS}/Table",
+        spawn=sim_utils.CuboidCfg(size=(0.9, 1.3, 0.04), collision_props=sim_utils.CollisionPropertiesCfg(),
+                                  physics_material=sim_utils.RigidBodyMaterialCfg(static_friction=0.4, dynamic_friction=0.35),
+                                  visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.32, 0.2, 0.12))),
+        init_state=AssetBaseCfg.InitialStateCfg(pos=(0.35, -0.21, scene["table_z"] - 0.02)),
+    )
+    cfg.observation_space = OBSERVATIONS
+    if cameras:
+        for name, cam in camera_cfgs(scene).items():
+            setattr(cfg.scene, f"{name}_camera", cam)
+    for k, v in overrides.items():
+        setattr(cfg, k, v)
+    return cfg
+
+
+def _transform(T, device):
+    return torch.tensor(T, dtype=torch.float32, device=device)
+
+
+class PlugUsbEnv(DirectRLEnv):
+    cfg: PlugUsbEnvCfg
+
+    def __init__(self, cfg: PlugUsbEnvCfg, render_mode: str | None = None, **kwargs):
+        super().__init__(cfg, render_mode, **kwargs)
+        import numpy as np
+
+        from .assets import BODY, SHELL, port_pose
+
+        self.scene_info = load_scene(cfg.scene_path)
+        self.robot: Articulation = self.scene["robot"]
+        self.hub: Articulation = self.scene["hub"]
+        names = self.robot.joint_names
+        self.arm_ids = [names.index(f"{a}_joint{i + 1}") for a in ("left", "right") for i in range(6)]
+        self.finger_ids = [[names.index(f"{a}_joint7"), names.index(f"{a}_joint8")] for a in ("left", "right")]
+        self.flange_ids = [self.robot.body_names.index(f"{a}_gripper") for a in ("left", "right")]
+        self.hub_body = self.hub.body_names.index("hub")
+        self.plug_body = self.hub.body_names.index("plug")
+        self.stroke = self.scene_info["robot"]["finger_stroke"]
+        H = self.scene_info["hub"]["size"][2]
+        seats = [port_pose(i)[:3, 3] for i in range(self.scene_info["hub"]["ports"])]
+        self.seats = torch.tensor(seats, dtype=torch.float32, device=self.device)          # (P, 3) hub frame
+        self.top_z = H
+        self.flange_T_tcp = _transform(FLANGE_T_TCP, self.device)
+        self.targets = torch.zeros(self.num_envs, 14, device=self.device)                  # arm q (12) + grippers (2)
+        self.was_out = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        self.success = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        self.start_state = torch.tensor(self.scene_info["robot"]["start_state"], dtype=torch.float32, device=self.device)
+        self.seat_z = float(seats[0][2])
+        self.plug_grip = torch.tensor([0.0, 0.0, SHELL[2] + BODY[2] / 2], device=self.device)   # body centre, plug frame
+        self.previous_actions = torch.zeros(self.num_envs, 14, device=self.device)
+        self.hub_start = torch.zeros(self.num_envs, 3, device=self.device)                  # x, y (env frame), yaw
+        self._set_pad_friction()
+        self.wrist_cameras = {}
+        for arm in ("left", "right"):
+            if f"{arm}_wrist_camera" in self.scene.keys():
+                pos, rot = _pose_xyzw(self.scene_info["cameras"][f"{arm}_wrist"]["T_link_cam"])
+                self.wrist_cameras[arm] = (self.robot.body_names.index(f"{arm}_camera"), torch.tensor(pos, device=self.device),
+                                           torch.tensor(rot, device=self.device))
+        self.demo = None
+        if cfg.demo_path:
+            d = np.load(cfg.demo_path)
+            self.demo = {k: torch.tensor(d[k], dtype=torch.float32, device=self.device) for k in d.files}
+            self.demo["was_out"] = self.demo["was_out"].bool()
+
+    def _set_pad_friction(self):
+        """Fingertip collision shapes get the pads' friction (the imported robot has one default material)."""
+        import warp as wp
+        view = self.robot.root_view
+        counts = [self.robot._physics_sim_view.create_rigid_body_view(path).max_shapes for path in view.link_paths[0]]
+        materials = wp.to_torch(view.get_material_properties()).clone()
+        for b, path in enumerate(view.link_paths[0]):
+            if path.rsplit("/", 1)[-1].endswith(("tip_left", "tip_right")):
+                start = sum(counts[:b])
+                materials[:, start:start + counts[b], 0] = PAD_FRICTION[0]
+                materials[:, start:start + counts[b], 1] = PAD_FRICTION[1]
+        ids = torch.arange(self.num_envs, dtype=torch.int32)
+        view.set_material_properties(wp.from_torch(materials.contiguous(), dtype=wp.float32), wp.from_torch(ids, dtype=wp.int32))
+
+    # ----- state -----
+    def plug_in_hub(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Plug position (N, 3) and its z axis (N, 3) in the hub frame."""
+        from isaaclab.utils.math import quat_apply, quat_apply_inverse
+        pos = self.hub.data.body_pos_w.torch
+        quat = self.hub.data.body_quat_w.torch
+        hub_p, hub_q = pos[:, self.hub_body], quat[:, self.hub_body]
+        plug_p, plug_q = pos[:, self.plug_body], quat[:, self.plug_body]
+        rel = quat_apply_inverse(hub_q, plug_p - hub_p)
+        z = torch.zeros_like(rel)
+        z[:, 2] = 1.0
+        axis = quat_apply_inverse(hub_q, quat_apply(plug_q, z))
+        return rel, axis
+
+    def tcp(self) -> torch.Tensor:
+        """(N, 2, 3) both tool centre points (between the fingertips), env frame."""
+        from isaaclab.utils.math import quat_apply
+        p = self.robot.data.body_pos_w.torch[:, self.flange_ids]
+        q = self.robot.data.body_quat_w.torch[:, self.flange_ids]
+        offset = self.flange_T_tcp[:3, 3].expand(p.shape[0], 2, 3)
+        return p + quat_apply(q.reshape(-1, 4), offset.reshape(-1, 3)).reshape(-1, 2, 3) - self.scene.env_origins[:, None]
+
+    def plug_grip_point(self) -> torch.Tensor:
+        """(N, 3) the plug body's centre, env frame."""
+        from isaaclab.utils.math import quat_apply
+        p = self.hub.data.body_pos_w.torch[:, self.plug_body]
+        q = self.hub.data.body_quat_w.torch[:, self.plug_body]
+        return p + quat_apply(q, self.plug_grip.expand(len(p), 3)) - self.scene.env_origins
+
+    def gripper_opening(self) -> torch.Tensor:
+        q = self.robot.data.joint_pos.torch
+        return torch.stack([q[:, self.finger_ids[a][0]] for a in range(2)], 1) / self.stroke
+
+    def task_state(self) -> dict[str, torch.Tensor]:
+        rel, axis = self.plug_in_hub()
+        d = rel[:, None, :] - self.seats[None]                                   # (N, P, 3)
+        lateral = torch.linalg.norm(d[..., :2], dim=-1)
+        port = torch.argmin(lateral, dim=1)
+        idx = torch.arange(self.num_envs, device=self.device)
+        tilt = torch.acos(torch.clamp(axis[:, 2], -1.0, 1.0))
+        depth = d[idx, port, 2]
+        seated = (lateral[idx, port] < SEAT_LATERAL) & (depth.abs() < SEAT_DEPTH) & (tilt < SEAT_TILT)
+        released = (self.gripper_opening() > RELEASED).all(1)
+        return dict(rel=rel, axis=axis, port=port, lateral=lateral[idx, port], depth=depth, tilt=tilt, seated=seated,
+                    out=rel[:, 2] > self.top_z + OUT_HEIGHT, released=released)
+
+    # ----- control -----
+    def set_targets(self, targets: torch.Tensor):
+        """Joint targets (N, 14) in the dataset's state layout: per arm six joints then the gripper opening."""
+        self.targets[:, :6], self.targets[:, 6:12] = targets[:, 0:6], targets[:, 7:13]
+        self.targets[:, 12], self.targets[:, 13] = targets[:, 6], targets[:, 13]
+
+    def _pre_physics_step(self, actions: torch.Tensor):
+        self.actions = actions.clamp(-1.0, 1.0)
+        self.targets[:, :12] += self.cfg.action_scale * self.actions[:, :12]
+        self.targets[:, 12:] = 0.5 * (self.actions[:, 12:] + 1.0)
+
+    def _move_wrist_cameras(self):
+        """The imported robot's links are instance proxies, so a camera cannot be parented to one: put each wrist
+        camera at its link's pose (times the measured mount correction) before every physics step."""
+        from isaaclab.utils.math import combine_frame_transforms
+        for arm, (link, pos, rot) in self.wrist_cameras.items():
+            p = self.robot.data.body_pos_w.torch[:, link]
+            q = self.robot.data.body_quat_w.torch[:, link]
+            cp, cq = combine_frame_transforms(p, q, pos.expand(len(p), 3), rot.expand(len(p), 4))
+            self.scene[f"{arm}_wrist_camera"].set_world_poses(cp, cq, convention="ros")
+
+    def _apply_action(self):
+        if self.wrist_cameras:
+            self._move_wrist_cameras()
+        q = self.robot.data.joint_pos.torch.clone()
+        q[:, self.arm_ids] = self.targets[:, :12]
+        for a in range(2):
+            q[:, self.finger_ids[a]] = (self.targets[:, 12 + a].clamp(0, 1) * self.stroke)[:, None]
+        self.robot.set_joint_position_target_index(target=q)
+
+    # ----- RL interface -----
+    def _get_observations(self) -> dict:
+        """Teacher observation (privileged): robot, hub, plug and task progress, all in the env frame."""
+        from isaaclab.utils.math import yaw_quat
+        s = self.task_state()
+        q = self.robot.data.joint_pos.torch
+        dq = self.robot.data.joint_vel.torch
+        arm_q = torch.cat([q[:, self.arm_ids], self.gripper_opening()], 1)
+        arm_dq = torch.cat([dq[:, self.arm_ids], dq[:, [self.finger_ids[0][0], self.finger_ids[1][0]]] / self.stroke], 1)
+        tcp = self.tcp()
+        hub_p = self.hub.data.body_pos_w.torch[:, self.hub_body] - self.scene.env_origins
+        hub_q = self.hub.data.body_quat_w.torch[:, self.hub_body]
+        grip = self.plug_grip_point()
+        obs = torch.cat([arm_q, 0.1 * arm_dq, self.targets,
+                         tcp.reshape(-1, 6), torch.cat([hub_p, yaw_quat(hub_q)], 1),
+                         grip, grip - tcp[:, 1], s["rel"], s["axis"],
+                         torch.stack([s["lateral"] / 0.01, s["depth"] / 0.01, s["out"].float()], 1),
+                         torch.stack([s["seated"].float(), s["released"].float(), self.was_out.float(),
+                                      self.episode_length_buf.float() / self.max_episode_length,
+                                      torch.zeros_like(s["depth"]), torch.zeros_like(s["depth"])], 1)], 1)
+        return {"policy": obs}
+
+    def _get_rewards(self) -> torch.Tensor:
+        s = self.task_state()
+        self.was_out |= s["out"]
+        self.success = s["seated"] & s["released"] & self.was_out
+        grip_dist = torch.linalg.norm(self.plug_grip_point() - self.tcp()[:, 1], dim=1)
+        near = 1.0 - torch.tanh(grip_dist / REACH_SCALE)
+        # phase 1, plug still in its first port: reach it and pull it out
+        lift = torch.clamp((s["rel"][:, 2] - self.seat_z) / (self.top_z + OUT_HEIGHT - self.seat_z), 0.0, 1.0)
+        pull = near + 2.0 * lift
+        # phase 2, plug out: shell tip over a port, aligned, then down into it
+        over = 1.0 - torch.tanh(s["lateral"] / 0.01)
+        aligned = 1.0 - torch.tanh(s["tilt"] / math.radians(15.0))
+        down = 1.0 - torch.tanh(torch.clamp(s["depth"], min=0.0) / 0.01)
+        insert = 3.0 + near + 2.0 * over * aligned + 3.0 * over * aligned * down
+        # phase 3, seated: let go with both grippers
+        release = 10.0 + 2.0 * self.gripper_opening().clamp(0, 1).mean(1)
+        phase = torch.where(self.was_out & s["seated"], release, torch.where(self.was_out, insert, pull))
+        hub_shift = torch.linalg.norm(self.hub.data.body_pos_w.torch[:, self.hub_body, :2] - self.scene.env_origins[:, :2]
+                                      - self.hub_start[:, :2], dim=1)
+        rate = ((self.actions - self.previous_actions) ** 2).sum(1)
+        self.previous_actions = self.actions.clone()
+        return 0.1 * phase + SUCCESS_BONUS * self.success.float() - 2.0 * torch.clamp(hub_shift - 0.05, min=0.0) \
+            - 0.005 * rate - 0.002 * (self.actions[:, :12] ** 2).sum(1)
+
+    def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
+        hub_z = self.hub.data.body_pos_w.torch[:, self.hub_body, 2]
+        fell = hub_z < self.scene_info["table_z"] - 0.05
+        timeout = self.episode_length_buf >= self.max_episode_length - 1
+        return (self.success & self.cfg.terminate_on_success) | fell, timeout
+
+    def _reset_idx(self, env_ids):
+        super()._reset_idx(env_ids)
+        if env_ids is None:
+            env_ids = torch.arange(self.num_envs, device=self.device)
+        n = len(env_ids)
+        # recorded start, hub pose randomised
+        robot_pose = self.robot.data.default_root_pose.torch[env_ids].clone()
+        robot_pose[:, :3] += self.scene.env_origins[env_ids]
+        hub_pose = self.hub.data.default_root_pose.torch[env_ids].clone()
+        shift = (torch.rand(n, 2, device=self.device) * 2 - 1) * self.cfg.hub_xy_noise
+        dyaw = (torch.rand(n, device=self.device) * 2 - 1) * self.cfg.hub_yaw_noise
+        hub_pose[:, :2] += shift
+        hub_pose[:, 3:7] = _yaw_mul(dyaw, hub_pose[:, 3:7])
+        robot_q = self.robot.data.default_joint_pos.torch[env_ids].clone()
+        hub_q = self.hub.data.default_joint_pos.torch[env_ids].clone()
+        start = self.start_state.expand(n, -1)
+        targets = torch.zeros(n, 14, device=self.device)
+        targets[:, :6], targets[:, 6:12], targets[:, 12], targets[:, 13] = start[:, 0:6], start[:, 7:13], start[:, 6], start[:, 13]
+        was_out = torch.zeros(n, dtype=torch.bool, device=self.device)
+        # or a state of the ground-truth replay
+        if self.demo is not None:
+            pick = torch.rand(n, device=self.device) < self.cfg.demo_fraction
+            k = torch.randint(0, len(self.demo["robot_q"]), (n,), device=self.device)[pick]
+            robot_q[pick] = self.demo["robot_q"][k]
+            hub_q[pick] = self.demo["hub_q"][k]
+            hub_pose[pick] = self.demo["hub_pose"][k]
+            targets[pick] = self.demo["targets"][k]
+            was_out[pick] = self.demo["was_out"][k]
+        hub_pose[:, :3] += self.scene.env_origins[env_ids]
+        for asset, pose, q in ((self.robot, robot_pose, robot_q), (self.hub, hub_pose, hub_q)):
+            asset.write_root_pose_to_sim_index(root_pose=pose, env_ids=env_ids)
+            asset.write_root_velocity_to_sim_index(root_velocity=torch.zeros(n, 6, device=self.device), env_ids=env_ids)
+            asset.write_joint_position_to_sim_index(position=q, env_ids=env_ids)
+            asset.write_joint_velocity_to_sim_index(velocity=torch.zeros_like(q), env_ids=env_ids)
+        self.hub_start[env_ids, :2] = hub_pose[:, :2] - self.scene.env_origins[env_ids, :2]
+        self.targets[env_ids] = targets
+        self.was_out[env_ids] = was_out
+        self.success[env_ids] = False
+        self.previous_actions[env_ids] = 0.0
+
+    # ----- replay support -----
+    def restore(self, state: dict[str, torch.Tensor], env_ids: torch.Tensor | None = None):
+        """Put envs (all by default) into a `snapshot` state: (n, ...) tensors, hub pose in the env frame."""
+        if env_ids is None:
+            env_ids = torch.arange(self.num_envs, device=self.device)
+        n = len(env_ids)
+        hub_pose = state["hub_pose"].clone()
+        hub_pose[:, :3] += self.scene.env_origins[env_ids]
+        robot_pose = self.robot.data.default_root_pose.torch[env_ids].clone()
+        robot_pose[:, :3] += self.scene.env_origins[env_ids]
+        for asset, pose, q in ((self.robot, robot_pose, state["robot_q"]), (self.hub, hub_pose, state["hub_q"])):
+            asset.write_root_pose_to_sim_index(root_pose=pose, env_ids=env_ids)
+            asset.write_root_velocity_to_sim_index(root_velocity=torch.zeros(n, 6, device=self.device), env_ids=env_ids)
+            asset.write_joint_position_to_sim_index(position=q, env_ids=env_ids)
+            asset.write_joint_velocity_to_sim_index(velocity=torch.zeros_like(q), env_ids=env_ids)
+        self.robot.set_joint_position_target_index(target=state["robot_q"], env_ids=env_ids)
+        self.targets[env_ids] = state["targets"]
+        self.was_out[env_ids] = state["was_out"].bool()
+
+    def snapshot(self) -> dict[str, torch.Tensor]:
+        """Everything a reset needs to put env 0..N back in its present state (see `_reset_idx`)."""
+        pose = torch.cat([self.hub.data.root_pos_w.torch - self.scene.env_origins, self.hub.data.root_quat_w.torch], 1)
+        return dict(robot_q=self.robot.data.joint_pos.torch.clone(), hub_q=self.hub.data.joint_pos.torch.clone(),
+                    hub_pose=pose, targets=self.targets.clone(), was_out=self.was_out.clone())
+
+
+def _yaw_mul(yaw: torch.Tensor, quat_xyzw: torch.Tensor) -> torch.Tensor:
+    """Rotate xyzw quaternions about the world z axis by yaw (rad)."""
+    from isaaclab.utils.math import quat_mul
+    turn = torch.zeros(len(yaw), 4, device=yaw.device)
+    turn[:, 2], turn[:, 3] = torch.sin(yaw / 2), torch.cos(yaw / 2)
+    return quat_mul(turn, quat_xyzw)
