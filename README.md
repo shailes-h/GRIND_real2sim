@@ -5,7 +5,7 @@ replayed in that copy until it succeeds there by a clear rule. Thousands of rand
 first a teacher that sees the simulator's state, then a light vision student distilled from it. The student runs
 on the real robot, and what it does there feeds the next round of simulation updates.
 
-The first task is **plug_usb**: pull a USB plug out of one port of a hub and seat it in another.
+The first task is **plug_usb**: pull a USB plug out of its port on a hub and seat it again.
 Success, the same rule in replay, reward and evaluation: the plug is seated in a USB-A port (after having been
 out) and both grippers are open.
 
