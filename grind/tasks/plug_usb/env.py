@@ -79,6 +79,9 @@ HUB_XY_NOISE = 0.02            # m, half-range of the hub's start position aroun
 HUB_YAW_NOISE = math.radians(10.0)
 DEMO_FRACTION = 0.5            # of resets that start from a ground-truth replay state (when given)
 DEMO_FOCUS = 0.5               # of those, the share started in the insertion window (plug out, not yet reseated)
+DRILL_ADVANCE = 0.7            # drill success (running mean) at which the drill window reaches back
+DRILL_STEP_S = 1.0             # s it reaches back each time
+DRILL_EARLIEST_S = 3.0         # s after the replay's plug came out: as far back as drills start
 INSERT_WINDOW_S = 20.0         # s after the replay's plug first came out (it was reseated 25 s after)
 SUCCESS_BONUS = 10.0
 # Per-step phase reward levels: pulling pays at most 3, inserting at most 11 (`_get_rewards`); seated must pay more
@@ -189,6 +192,14 @@ class PlugUsbEnvCfg(DirectRLEnvCfg):
     imitation_weight: float = 0.3   # reward per step for following the prior exactly, times its weight
     end_tail: int | None = None     # with demo states: end episodes this many steps after the replay's last frame
     prior_inserter: bool = False    # once the plug is out and held, the right arm's prior is the scripted inserter
+    # Insertion drills (with demo states): short episodes that start at the replay's last seconds before the plug
+    # was reseated, the right arm's targets jolted so the plug starts off the port; no prior.  The window starts
+    # at `drill_window_s` and reaches back `DRILL_STEP_S` at a time, toward just after the pull, whenever drills
+    # succeed `DRILL_ADVANCE` of the time (a reverse curriculum).
+    drill_fraction: float = 0.0     # of all resets
+    drill_window_s: tuple[float, float] = (56.4, 60.0)   # replay clock: plug over the port, going down
+    drill_episode_s: float = 8.0     # after the window's end: every drill ends at the same replay time
+    drill_noise: float = 0.01       # rad, std of the right arm's target jolt per joint (~5 mm at the plug)
     sim: SimulationCfg = SimulationCfg(
         dt=1 / 240,
         gravity=(0.0, 0.0, -9.81),
@@ -352,6 +363,11 @@ class PlugUsbEnv(DirectRLEnv):
         if self.demo is not None:
             out_k = int(self.demo["was_out"].nonzero()[0, 0])
             self.insert_window = (out_k, min(out_k + int(INSERT_WINDOW_S * 30), len(self.demo["was_out"])))
+        self.drill = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        self.end_k = torch.full((self.num_envs,), 2 ** 62, dtype=torch.long, device=self.device)
+        self.drill_success = 0.0
+        self.drill_k = (int(cfg.drill_window_s[0] * 30), int(cfg.drill_window_s[1] * 30))
+        self.drill_earliest = self.insert_window[0] + int(DRILL_EARLIEST_S * 30)
         self.ref_len = len(self.prior) if self.prior is not None else len(self.demo["targets"]) if self.demo is not None else 0
 
     def _set_pad_friction(self):
@@ -505,7 +521,8 @@ class PlugUsbEnv(DirectRLEnv):
             self.beta = self.prior_weight()
             if self.beta > 0:
                 self.ref = self.reference()
-                self.targets += self.beta * PRIOR_PULL * (self.ref - self.targets)
+                guided = (~self.drill).float()[:, None]                  # drills go without the prior
+                self.targets += self.beta * PRIOR_PULL * guided * (self.ref - self.targets)
                 self.targets[:, :12] = torch.maximum(torch.minimum(self.targets[:, :12], limits[..., 1]), limits[..., 0])
 
     def _move_wrist_cameras(self):
@@ -566,7 +583,7 @@ class PlugUsbEnv(DirectRLEnv):
                          torch.stack([s["seated"].float(), s["released"].float(), self.was_out.float(),
                                       self.episode_length_buf.float() / self.max_episode_length,
                                       self.ref_k.float() / max(self.ref_len, 1),
-                                      torch.full_like(s["depth"], self.beta)], 1)], 1)
+                                      self.beta * (~self.drill).float()], 1)], 1)
         out = {"policy": torch.nan_to_num(obs, 0.0, 0.0, 0.0)}    # a broken copy (see `is_broken`) restarts
         if self.wrist_cameras:                 # the student: what the real robot has
             out["proprio"] = torch.cat([arm_q, 0.1 * arm_dq, self.targets, self.clock()[:, None]], 1)
@@ -628,6 +645,8 @@ class PlugUsbEnv(DirectRLEnv):
                                   out=self.was_out.float().mean(), seated_after_out=(self.was_out & s["seated"]).float().mean(),
                                   out_in_grasp=(self.was_out & (held > 0)).float().mean(),
                                   success_after_pull=torch.tensor(self.success_after_pull, device=self.device),
+                                  drill_success=torch.tensor(self.drill_success, device=self.device),
+                                  drill_from_s=torch.tensor(self.drill_k[0] / 30.0, device=self.device),
                                   broken=self.broken.float().mean())
         hub_shift = torch.linalg.norm(self.hub.data.body_pos_w.torch[:, self.hub_body, :2] - self.scene.env_origins[:, :2]
                                       - self.hub_start[:, :2], dim=1)
@@ -639,7 +658,7 @@ class PlugUsbEnv(DirectRLEnv):
             self.extras["log"]["prior_weight"] = torch.tensor(self.beta, device=self.device)
         if self.ref is not None:
             err = ((self.robot.data.joint_pos.torch[:, self.arm_ids] - self.ref[:, :12]) ** 2).mean(1)
-            reward = reward + self.cfg.imitation_weight * self.beta * torch.exp(-err / IMITATION_SIGMA ** 2)
+            reward = reward + self.cfg.imitation_weight * self.beta * torch.exp(-err / IMITATION_SIGMA ** 2) * (~self.drill)
         return torch.where(self.broken, torch.zeros_like(reward), torch.nan_to_num(reward))
 
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
@@ -647,8 +666,7 @@ class PlugUsbEnv(DirectRLEnv):
         fell = hub_z < self.scene_info["table_z"] - 0.05
         self.broken = self.is_broken()
         timeout = self.episode_length_buf >= self.max_episode_length - 1
-        if self.ref_len and self.cfg.end_tail is not None:
-            timeout |= self.ref_k >= self.ref_len - 1 + self.cfg.end_tail
+        timeout |= self.ref_k >= self.end_k
         return (self.success & self.cfg.terminate_on_success) | fell | self.broken, timeout
 
     def is_broken(self) -> torch.Tensor:
@@ -696,9 +714,33 @@ class PlugUsbEnv(DirectRLEnv):
             hub_pose[pick] = self.demo["hub_pose"][k]
             targets[pick] = self.demo["targets"][k]
             was_out[pick] = self.demo["was_out"][k]
+        end_k = torch.full((n,), 2 ** 62, dtype=torch.long, device=self.device)
+        if self.ref_len and self.cfg.end_tail is not None:
+            end_k[:] = self.ref_len - 1 + self.cfg.end_tail
+        # drills: how the last ones went (running mean; reach back when they mostly succeed), then new ones
+        was_drill = self.drill[env_ids]
+        if was_drill.any():
+            rate = float(self.succeeded[env_ids][was_drill].float().mean())
+            self.drill_success = 0.95 * self.drill_success + 0.05 * rate
+            if self.drill_success > DRILL_ADVANCE and self.drill_k[0] > self.drill_earliest:
+                self.drill_k = (max(self.drill_k[0] - int(DRILL_STEP_S * 30), self.drill_earliest), self.drill_k[1])
+                self.drill_success = 0.0
+        drill = torch.zeros(n, dtype=torch.bool, device=self.device)
+        if self.demo is not None and self.cfg.drill_fraction > 0:
+            drill = torch.rand(n, device=self.device) < self.cfg.drill_fraction
+            k = torch.randint(self.drill_k[0], self.drill_k[1], (n,), device=self.device)[drill]
+            offset[drill] = 0.0
+            ref_k[drill] = k
+            robot_q[drill] = self.demo["robot_q"][k]
+            hub_q[drill] = self.demo["hub_q"][k]
+            hub_pose[drill] = self.demo["hub_pose"][k]
+            targets[drill] = self.demo["targets"][k]
+            targets[drill, 6:12] += self.cfg.drill_noise * torch.randn(len(k), 6, device=self.device)
+            was_out[drill] = self.demo["was_out"][k]
+            end_k[drill] = self.drill_k[1] + int(self.cfg.drill_episode_s * 30)    # earlier starts get longer
         # episodes that started in the insertion window: how many of them succeeded (running mean, logged)
         ending = (self.start_k[env_ids] >= self.insert_window[0]) & \
-                 (self.start_k[env_ids] < self.insert_window[1])
+                 (self.start_k[env_ids] < self.insert_window[1]) & ~was_drill
         if ending.any():
             rate = self.succeeded[env_ids][ending].float().mean()
             self.success_after_pull = 0.95 * self.success_after_pull + 0.05 * float(rate)
@@ -714,6 +756,8 @@ class PlugUsbEnv(DirectRLEnv):
         self.was_out[env_ids] = was_out
         self.hub_offset[env_ids] = offset
         self.ref_k[env_ids] = ref_k
+        self.end_k[env_ids] = end_k
+        self.drill[env_ids] = drill
         self.success_steps[env_ids] = 0
         self.success[env_ids] = False
         self.succeeded[env_ids] = False

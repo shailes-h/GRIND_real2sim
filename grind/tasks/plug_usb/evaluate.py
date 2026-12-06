@@ -37,18 +37,28 @@ def main():
     ap.add_argument("--start-s", type=float, nargs=2, metavar=("FROM", "TO"),
                     help="start at replay states between these times (with --demo), e.g. 38 55: just after the pull")
     ap.add_argument("--prior-weight", type=float, default=0.0, help="action prior weight during the episode (with --demo)")
+    ap.add_argument("--video", type=Path, help="also write an mp4 of the first copies' three cameras (use few --num-envs)")
+    ap.add_argument("--video-rows", type=int, default=4, help="copies shown in the video")
+    ap.add_argument("--drill", type=float, nargs=2, metavar=("FROM", "TO"),
+                    help="insertion drills (with --demo): start in this replay window (s), right arm jolted, no prior")
+    ap.add_argument("--drill-noise", type=float, default=0.01, help="rad, std of the drills' right-arm target jolt")
+    ap.add_argument("--noise", type=float, default=0.0, help="Gaussian action noise (PPO's exploration) added to the policy")
     args = ap.parse_args()
 
     from isaaclab.app import AppLauncher
-    app = AppLauncher(headless=True, enable_cameras=args.student is not None).app
+    cameras = args.student is not None or args.video is not None
+    app = AppLauncher(headless=True, enable_cameras=cameras).app
 
     import torch
 
     from .env import PlugUsbEnv, make_cfg, replay_episodes
 
-    cfg = make_cfg(str(args.scene), num_envs=args.num_envs, cameras=args.student is not None)
+    cfg = make_cfg(str(args.scene), num_envs=args.num_envs, cameras=cameras,
+                   **({} if args.student is not None or args.video is None else dict(image_scale=0.5)))
     if args.demo:
         replay_episodes(cfg, str(args.demo), demo_fraction=0.0)       # every episode from the recorded start
+    if args.demo and args.drill:
+        cfg.drill_fraction, cfg.drill_window_s, cfg.drill_noise = 1.0, tuple(args.drill), args.drill_noise
     if args.no_randomise:
         cfg.hub_xy_noise = cfg.hub_yaw_noise = 0.0
     if args.demo and args.prior_weight > 0:
@@ -81,10 +91,15 @@ def main():
     out_t = torch.full((n,), float("nan"), device=env.device)
     success_t = torch.full((n,), float("nan"), device=env.device)
     done = torch.zeros(n, dtype=torch.bool, device=env.device)
+    video = Video(args.video, env, min(args.video_rows, n)) if args.video else None
     for k in range(int(env.max_episode_length)):
         with torch.no_grad():
             action = policy(obs)
+        if args.noise > 0:
+            action = action + args.noise * torch.randn_like(action)
         obs, _, terminated, truncated, _ = env.step(action)
+        if video is not None and k % 3 == 0:
+            video.add(k, done | terminated | truncated)
         if plugger is not None:
             plugger.reset(terminated | truncated)
             if k % 60 == 0:
@@ -93,14 +108,54 @@ def main():
         out_t = torch.where(torch.isnan(out_t) & env.was_out & ~done, torch.full_like(out_t, t), out_t)
         success_t = torch.where(torch.isnan(success_t) & env.success & ~done, torch.full_like(success_t, t), success_t)
         done |= terminated | truncated
-    result = dict(start_s=args.start_s, prior_weight=args.prior_weight, envs=n, success=float((~torch.isnan(success_t)).float().mean()), plug_out=float((~torch.isnan(out_t)).float().mean()),
+        if done.all():
+            break
+    result = dict(start_s=args.start_s, prior_weight=args.prior_weight, noise=args.noise, drill=args.drill, drill_noise=args.drill_noise if args.drill else None, envs=n, success=float((~torch.isnan(success_t)).float().mean()), plug_out=float((~torch.isnan(out_t)).float().mean()),
                   median_success_s=float(success_t[~torch.isnan(success_t)].median()) if (~torch.isnan(success_t)).any() else None,
                   policy=str(args.teacher or args.student or args.expert or "zero"), randomised=not args.no_randomise)
+    if video is not None:
+        video.close()
     print(json.dumps(result, indent=1))
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(result, indent=1))
     app.close()
+
+
+class Video:
+    """The first `rows` copies, one row each: top, left wrist and right wrist camera, with time and task state."""
+
+    def __init__(self, path: Path, env, rows: int):
+        import subprocess
+        self.env, self.rows = env, rows
+        cam = env.scene["top_camera"].cfg
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.ffmpeg = subprocess.Popen(          # raw RGB frames in, H.264 out
+            ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{3 * cam.width}x{rows * cam.height}",
+             "-r", "10", "-i", "-", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "23", str(path)], stdin=subprocess.PIPE)
+
+    def add(self, k: int, finished):
+        import cv2
+        import numpy as np
+        env, s = self.env, self.env.task_state()
+        rows = []
+        for i in range(self.rows):
+            tiles = []
+            for name in ("top", "left_wrist", "right_wrist"):
+                rgb = env.scene[f"{name}_camera"].data.output["rgb"]
+                rgb = rgb.torch if hasattr(rgb, "torch") else rgb
+                tiles.append(rgb[i, ..., :3].cpu().numpy().astype(np.uint8))
+            row = np.ascontiguousarray(np.concatenate(tiles, 1))
+            state = "SUCCESS" if bool(env.succeeded[i]) else "seated" if bool(env.was_out[i] & s["seated"][i]) else \
+                "out" if bool(env.was_out[i]) else "in start port"
+            text = f"copy {i}  {k / 30:5.1f} s  {state}" + ("  (ended)" if bool(finished[i]) else "")
+            cv2.putText(row, text, (6, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 0), 1)
+            rows.append(row)
+        self.ffmpeg.stdin.write(np.concatenate(rows, 0).tobytes())
+
+    def close(self):
+        self.ffmpeg.stdin.close()
+        assert self.ffmpeg.wait() == 0, "ffmpeg failed"
 
 
 def teacher_policy(checkpoint: Path, env):

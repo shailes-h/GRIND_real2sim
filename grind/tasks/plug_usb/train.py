@@ -20,7 +20,7 @@ from pathlib import Path
 TEACHER_HIDDEN = [512, 256, 128]
 
 
-def agent_cfg(out: Path, iterations: int, steps: int):
+def agent_cfg(out: Path, iterations: int, steps: int, init_std: float = 0.2):
     from isaaclab.utils import configclass
     from isaaclab_rl.rsl_rl import RslRlMLPModelCfg, RslRlOnPolicyRunnerCfg, RslRlPpoAlgorithmCfg
 
@@ -35,7 +35,7 @@ def agent_cfg(out: Path, iterations: int, steps: int):
         clip_actions = 1.0
         # exploration noise 0.2: with 0.5 the untrained policy loses the plug under the full prior (out 7 % vs 64 %)
         actor = RslRlMLPModelCfg(hidden_dims=TEACHER_HIDDEN, activation="elu", obs_normalization=True,
-                                 distribution_cfg=RslRlMLPModelCfg.GaussianDistributionCfg(init_std=0.2))
+                                 distribution_cfg=RslRlMLPModelCfg.GaussianDistributionCfg(init_std=init_std))
         critic = RslRlMLPModelCfg(hidden_dims=TEACHER_HIDDEN, activation="elu", obs_normalization=True)
         algorithm = RslRlPpoAlgorithmCfg(value_loss_coef=1.0, use_clipped_value_loss=True, clip_param=0.2,
                                          entropy_coef=0.002, num_learning_epochs=5, num_mini_batches=8,
@@ -59,6 +59,10 @@ def main():
     ap.add_argument("--prior-hold", type=int, default=200, help="iterations at full prior weight")
     ap.add_argument("--prior-decay", type=int, default=800, help="iterations of decay to no prior")
     ap.add_argument("--episode-s", type=float, help="episode length (env default if not given)")
+    ap.add_argument("--drill", type=float, default=0.0, help="share of episodes that are insertion drills (with --demo)")
+    ap.add_argument("--drill-noise", type=float, default=0.01, help="rad, std of the drills' right-arm target jolt")
+    ap.add_argument("--init-std", type=float, default=0.2,
+                    help="initial exploration noise (actions); the port's ~0.6 mm clearance wants it small")
     args = ap.parse_args()
 
     import warp as wp
@@ -83,8 +87,9 @@ def main():
         cfg.episode_length_s = args.episode_s
     if args.demo:
         replay_episodes(cfg, str(args.demo))
+        cfg.drill_fraction, cfg.drill_noise = args.drill, args.drill_noise
     env = RslRlVecEnvWrapper(PlugUsbEnv(cfg), clip_actions=1.0)
-    agent = agent_cfg(args.out, args.iterations, args.steps)
+    agent = agent_cfg(args.out, args.iterations, args.steps, args.init_std)
     agent.seed = args.seed
     agent = handle_deprecated_rsl_rl_cfg(agent, check_rsl_rl_version())
     args.out.mkdir(parents=True, exist_ok=True)
