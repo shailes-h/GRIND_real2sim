@@ -19,7 +19,6 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import sys
 from pathlib import Path
 
 HOLD_S = 1.0
@@ -38,6 +37,8 @@ def main():
 
     import numpy as np
     import torch
+
+    from grind.rl.task import finish
 
     from .env import SUCCESS_HOLD, PlugUsbEnv, make_cfg
 
@@ -91,8 +92,7 @@ def main():
         row["ok"] = ok
         wrong += not ok
         print(json.dumps(row), flush=True)
-    app.close()
-    sys.exit(1 if wrong else 0)
+    finish(app, wrong == 0)
 
 
 if __name__ == "__main__":

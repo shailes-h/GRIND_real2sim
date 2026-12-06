@@ -14,11 +14,11 @@ LAB = os.environ.get("GRIND_LAB_PYTHON")
 @pytest.mark.skipif(not LAB or not SCENE.exists(), reason="needs Isaac Lab ($GRIND_LAB_PYTHON) and a built plug_usb scene")
 def test_replay_start_is_stable_with_the_plug_seated(tmp_path):
     env = dict(os.environ, OMNI_KIT_ACCEPT_EULA="YES")
-    subprocess.run([LAB, "-m", "grind.tasks.plug_usb.replay", str(SCENE), "--out", str(tmp_path), "--end", "3",
+    subprocess.run([LAB, "-m", "grind.rl.replay", "plug_usb", str(SCENE), "--out", str(tmp_path), "--end", "3",
                     "--num-envs", "4"], check=True, env=env, capture_output=True, timeout=900)
     frames = json.loads((tmp_path / "replay.json").read_text())["frames"]
-    assert all(f["seated"] and f["port"] == 6 for f in frames)
-    hub = [f["hub"] for f in frames]
+    assert not any(f["milestones"]["plug_out"] or f["success_now"] for f in frames)   # seated in its start port
+    hub = [f["workpiece"] for f in frames]
     assert max(abs(a - b) for a, b in zip(hub[0], hub[-1])) < 0.002          # the hub rests where it was put
 
 

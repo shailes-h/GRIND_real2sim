@@ -1,8 +1,8 @@
-"""Real and simulated camera images of the plug_usb replay side by side.
+"""Real and simulated camera images of a ground-truth replay side by side (any task).
 
-    python -m grind.tasks.plug_usb.compare runs/live/scenes/plug_usb/replay --dataset datasets/live/usb_plug
+    python -m grind.rl.compare runs/live/scenes/plug_usb/replay --dataset datasets/live/usb_plug
 
-Reads images.npz from `grind.tasks.plug_usb.replay --video` and the recorded videos of the episode.  Writes
+Reads images.npz from `grind.rl.replay --video` and the recorded videos of the episode.  Writes
 side_by_side.mp4 (rows: real, simulated; columns: top, left wrist, right wrist) and side_by_side.png, a sheet of
 six moments.
 """
@@ -13,7 +13,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ...live.episode import LiveEpisode
+from ..live.episode import LiveEpisode
 
 CAMERAS = (("top", "top"), ("left", "left_wrist"), ("right", "right_wrist"))
 

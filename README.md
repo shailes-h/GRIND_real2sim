@@ -95,16 +95,16 @@ python -m grind.tasks.plug_usb.build --dataset datasets/live/usb_plug --out runs
 ## 3. GT replay: success in simulation
 
 ```sh
-$GRIND_LAB_PYTHON -m grind.tasks.plug_usb.replay runs/live/scenes/plug_usb/scene.json \
-    --out runs/live/scenes/plug_usb/replay --expert-from 55 --num-envs 8 --states --video
-python -m grind.tasks.plug_usb.compare runs/live/scenes/plug_usb/replay --dataset datasets/live/usb_plug
+$GRIND_LAB_PYTHON -m grind.rl.replay plug_usb runs/live/scenes/plug_usb/scene.json \
+    --out runs/live/scenes/plug_usb/replay --num-envs 8 --states --video --set replay_expert_from_s=55
+python -m grind.rl.compare runs/live/scenes/plug_usb/replay --dataset datasets/live/usb_plug
 ```
 
 The replay works as follows:
 - The arms follow the recorded joint commands through the real servo gains. Where the real arm pressed (the left gripper holding the hub down), the simulated one presses as hard.
-- The teleoperator found the port again by searching around the real hub. The simulated hub is a few millimetres off, so that search misses. From 55 s on, a scripted inserter (`expert.py`) takes the right arm until the recorded release.
+- The teleoperator found the port again by searching around the real hub. The simulated hub is a few millimetres off, so that search misses. From 55 s on, a scripted inserter (`expert.py`) takes the right arm until the recorded release (`PlugUsbEnv.replay_helper`, switched on by `replay_expert_from_s`).
 - It writes:
-  - `replay.json`, the task state per frame plus when the plug came out and when it was seated;
+  - `replay.json`, the reward level, success rule and milestones per frame, and when each milestone and success first came;
   - `states.npz`, every frame's simulator state from a copy that succeeded. These are the reset states for training.
 - With `--video` it also renders the three cameras of the first copy that succeeded, and `compare` lays them beside the real ones in `side_by_side.mp4` / `.png`. `--video-every 3 --video-scale 0.5` gives 10 fps at 320 × 240 for viewing; the default is the student's 128 × 96.
 
@@ -114,59 +114,81 @@ final pose.
 
 ## 4. Train in simulation
 
+The whole loop from the data on disk is one command. Each stage is timed and gated (`grind.rl.loop`, see
+`grind/tasks/README.md`):
+
 ```sh
-$GRIND_LAB_PYTHON -m grind.tasks.plug_usb.check_success runs/live/scenes/plug_usb/scene.json \
-    --states runs/live/scenes/plug_usb/replay/states.npz
-$GRIND_LAB_PYTHON -m grind.tasks.plug_usb.train runs/live/scenes/plug_usb/scene.json --num-envs 16384 --steps 24 \
-    --demo runs/live/scenes/plug_usb/replay/states.npz --prior --out runs/live/policies/plug_usb/teacher
-$GRIND_LAB_PYTHON -m grind.tasks.plug_usb.evaluate runs/live/scenes/plug_usb/scene.json \
-    --teacher runs/live/policies/plug_usb/teacher/model_1999.pt --demo runs/live/scenes/plug_usb/replay/states.npz
-$GRIND_LAB_PYTHON -m grind.tasks.plug_usb.distill runs/live/scenes/plug_usb/scene.json \
-    --teacher runs/live/policies/plug_usb/teacher/model_1999.pt --num-envs 256 \
-    --demo runs/live/scenes/plug_usb/replay/states.npz --out runs/live/policies/plug_usb/student
-$GRIND_LAB_PYTHON -m grind.tasks.plug_usb.evaluate runs/live/scenes/plug_usb/scene.json \
-    --student runs/live/policies/plug_usb/student/export --demo runs/live/scenes/plug_usb/replay/states.npz --num-envs 64
+$GRIND_HARNESS_PYTHON -m grind.rl.loop plug_usb --run runs/loop/plug_usb/<id>          # calibrate ... video
+$GRIND_HARNESS_PYTHON -m grind.rl.loop plug_usb --run runs/loop/plug_usb/<id> --status
 ```
+
+Stages: `calibrate`, `measure`, `build`, `replay`, `compare`, `check_success`, `check_reward`, `audit`, `scan`,
+`train`, `evaluate`, `video`. `<run>/timeline.md` has the seconds per stage; `<run>/events.jsonl` has a line at
+every stage start and end. The learning stages one by one:
+
+```sh
+S=runs/live/scenes/plug_usb/scene.json D=runs/live/scenes/plug_usb/replay/states.npz
+$GRIND_LAB_PYTHON -m grind.rl.audit plug_usb $S --demo $D --out audit.json --plot audit.png
+$GRIND_LAB_PYTHON -m grind.rl.scan plug_usb $S --demo $D --out difficulty.json --plot difficulty.png
+$GRIND_LAB_PYTHON -m grind.rl.train plug_usb $S --demo $D --num-envs 16384 --prior --drill 0.5 --init-std 0.05 \
+    --gripper-std 0.2 --dr-start 0.3 --end-on-success --stop-at 0.9 --out runs/live/policies/plug_usb/teacher
+$GRIND_LAB_PYTHON -m grind.rl.evaluate plug_usb $S --teacher runs/live/policies/plug_usb/teacher/model_N.pt --demo $D
+$GRIND_LAB_PYTHON -m grind.tasks.plug_usb.distill $S --teacher runs/live/policies/plug_usb/teacher/model_N.pt \
+    --num-envs 256 --demo $D --out runs/live/policies/plug_usb/student
+```
+
+What is task-agnostic, in `grind/rl/`, and what a task supplies is listed in `grind/tasks/README.md`, together
+with the rules for success rules and rewards. The agents that write a new task, and the QA agent that checks them,
+are defined in `.claude/agents/`.
+
+**Checks before training**
+- `audit`: every frame of the successful replay is put back in the simulator. Along it, the reward level must never fall more than 1 level below its best so far, it must climb at least 5 levels, and the success rule must be false at the start, true at the end and hold without flickering.
+- `scan`: the replay's own actions from every second of the replay, the arms jolted as in drills. It gives success against start time, and the hard sections are where that drops. The replay must still succeed from its last 3 s (≥ 50 %), or the scene is wrong.
+- `check_reward` (task-specific, random states): phase order, the grasp, monotone steps toward the goal, steep sub-goals.
+- `check_success` (task-specific): states built to pass or fool the success rule.
 
 **Teacher**
 - PPO on privileged state: joints, hub, plug and task progress.
 - Actions are target steps at 30 Hz: at most 0.03 rad per arm joint and 0.15 of the gripper opening (the
   teleoperator's fastest gripper command was 0.14 per frame).
-- Each episode starts either at the recorded start, with the hub moved ±2 cm and ±10°, or at a GT replay state.
-- Randomised per episode: the hub's pose and the plug's retention force (4–12 N).
+- **Starts.** Each episode starts at the recorded start or, as a drill (`--drill` of them), at a replay state, with
+  the arms' targets jolted (`--drill-noise`, 0.01 rad) and without the prior. Drills start where the **start
+  curriculum** sends them: the replay is cut into 1 s bins, and each bin keeps the success rate of the drills started
+  in it. Starts are drawn from bins that are neither mastered (> 90 %) nor hopeless (< 10 %), plus a 5 % floor for the
+  rest (after Florensa et al. 2017). The hard sections get the practice without being named. Logs:
+  `drill_frontier_from_s`, `drill_frontier_bins`, `drill_mastered_bins`.
+- **Domain randomisation.** The hub's start pose is randomised by ±5 cm and ±30° at full range. In replay states,
+  an arm near the hub (within its half-diagonal + 3 cm) moves with it by IK (`grind.rl.retarget`), while an arm away
+  from it stays put. `--dr-start 0.3` starts at 30 % of the range and widens it by 10 % whenever episodes at the edge
+  of the present range succeed at least 0.8 times as often as all of them (`grind.rl.curriculum.Ramp`; log
+  `dr_scale`). Also randomised: the plug's retention force (4–12 N).
+- Both curricula are saved beside every checkpoint (`model_N.curriculum.json`), and `--resume` continues them.
 - The reward follows the task's phases:
   1. reach, grasp and pull out;
   2. bring the tip over a port, aligned, and push it down;
   3. open both grippers.
 
   Each phase pays more than the one before, success pays most, and the first success adds a bonus. Lifting and
-  inserting pay only while the right gripper holds the plug, so knocking it out pays less than pulling it.
+  inserting pay only while the right gripper holds the plug, so knocking it out pays less than pulling it. Once the
+  plug is seated, each gripper pays as it opens, up to the released mark. With `--end-on-success` an episode ends at
+  success and is paid what holding the success would have earned, so no simulation is spent on holding it.
 - **Action prior** (`--prior`, after [APEX](https://github.com/marmotlab/APEX)): after each policy step, the
-  targets are pulled half way toward the successful replay's targets at the frame the episode is at, shifted
-  for the episode's hub pose. That is APEX's added PD term, applied to step-wise targets. The pull is full for
-  `--prior-hold` iterations and then fades out over `--prior-decay`; while it lasts, following it is rewarded
-  too. After that the policy acts alone, as on the robot. With the full prior and the untrained policy's
-  exploration noise (0.2), 64 % of episodes from the recorded start get the plug out (98 % with no noise).
+  targets are pulled half way toward the successful replay's targets at the frame the episode is at. The
+  reference arms are moved with the hub by IK. The pull is full for `--prior-hold` iterations and fades out over
+  `--prior-decay`; while it lasts, following it is rewarded too. After that the policy acts alone, as on the robot.
 - **History** (`--history 3`): the policy sees the present observation, the last 3 and its last 3 actions. A
   checkpoint trained without history is widened on `--resume` (new inputs start at zero weight, same policy).
-- Once the plug is seated, each gripper pays as it opens up to the released mark; a held success pays most.
-- **Reward check** (`python -m grind.tasks.plug_usb.check_reward`, also a test): on 200k random task states, every
-  phase pays less than the next (pull < held insert < seated < success), losing the grasp never pays, no step
-  toward the goal lowers the reward, and each sub-goal (grasp, lift, over the port, fine-aligned, upright, down,
-  seat, open right, open left, hold) is worth a clear step. Both earlier reward bugs fail it. Training also logs
-  the insertion funnel: `out_in_grasp`, `over_port`, `fine_aligned`, `seated_after_out`, `seated_released`.
-  `--gripper-std` sets the exploration noise of the two gripper actions apart from the arms' (`--init-std`).
 - **Exploration noise matters at the port.** With the full prior from states after the pull, 21 % of episodes
   succeed; Gaussian action noise of 0.05 (1.5 mrad per step) brings that to 2 %, and 0.2 to 0 %. The port leaves
-  about 0.6 mm. `--init-std` sets the policy's starting noise (default 0.2).
-- **Insertion drills** (`--drill 0.8` with `--demo`): that share of episodes starts in the replay's last seconds
-  before the plug went back in (56.4–60 s), the right arm's targets jolted by `--drill-noise` rad per joint
-  (default 0.01, about 5 mm at the plug), with no prior. Every drill ends 8 s after the window. When 70 % of
-  4096 drills started in the present window succeed, the window reaches back 1 s, down to 3 s after the plug came out. The logs
-  show `drill_success` and `drill_from_s`. `evaluate --drill FROM TO [--drill-noise R]` measures the same thing.
-- With `--demo`, the policy keeps the replay's clock: an episode started at a replay state is that far into
-  the task, and every episode ends 5 s after the replay's last frame (about 95 s from the recorded start).
-  `evaluate` takes the same `--demo` and starts every episode at the recorded start.
+  about 0.6 mm. `--init-std` sets the arms' starting noise; `--gripper-std` sets the grippers' (opening both takes big steps).
+- **Stop.** `--stop-at 0.9` ends training once episodes from the recorded start succeed 90 % of the time (running
+  mean), with the prior gone and the randomisation at full range, for 20 iterations. `train_summary.json` records
+  why it stopped and how long it took.
+- With `--demo`, the policy keeps the replay's clock: an episode started at a replay state is that far into the
+  task, and every episode ends 5 s after the replay's last frame. `evaluate` takes the same `--demo`, starts every
+  episode at the recorded start with the hub randomised over its full range (`--dr-scale`), and reports when each
+  milestone (`plug_out`) and success came. `evaluate --drill FROM TO` measures drills in a fixed window.
+- Training logs the insertion funnel: `out_in_grasp`, `over_port`, `fine_aligned`, `seated_after_out`, `seated_released`.
 - Throughput (1× RTX 5090, 240 Hz physics, 30 Hz policy):
 
 | Copies | Policy steps/s |

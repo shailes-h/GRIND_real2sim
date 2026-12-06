@@ -23,7 +23,7 @@ def agent_cfg(iterations: int, steps: int, encoder: str = "dino"):
     from isaaclab_rl.rsl_rl import (RslRlCNNModelCfg, RslRlDistillationAlgorithmCfg, RslRlDistillationRunnerCfg,
                                     RslRlMLPModelCfg)
 
-    from .train import TEACHER_HIDDEN
+    from grind.rl.train import TEACHER_HIDDEN
 
     @configclass
     class StudentCfg(RslRlDistillationRunnerCfg):
@@ -80,7 +80,7 @@ def export(runner, env, out: Path):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("scene", type=Path)
-    ap.add_argument("--teacher", type=Path, required=True, help="teacher checkpoint (grind.tasks.plug_usb.train)")
+    ap.add_argument("--teacher", type=Path, required=True, help="teacher checkpoint (grind.rl.train)")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--num-envs", type=int, default=256)
     ap.add_argument("--demo", type=Path)
