@@ -79,8 +79,12 @@ HUB_XY_NOISE = 0.02            # m, half-range of the hub's start position aroun
 HUB_YAW_NOISE = math.radians(10.0)
 DEMO_FRACTION = 0.5            # of resets that start from a ground-truth replay state (when given)
 DEMO_FOCUS = 0.5               # of those, the share started in the insertion window (plug out, not yet reseated)
-INSERT_WINDOW_S = 30.0         # s after the replay's plug first came out
+INSERT_WINDOW_S = 20.0         # s after the replay's plug first came out (it was reseated 25 s after)
 SUCCESS_BONUS = 10.0
+# Per-step phase reward levels: pulling pays at most 3, inserting at most 11 (`_get_rewards`); seated must pay more
+# than the best insertion step, or hovering aligned just above the port pays more than seating the plug.
+SEATED_LEVEL = 12.0
+SUCCESS_LEVEL = 16.0
 REACH_SCALE = 0.03             # m
 RETENTION_FORCE = 8.0          # N; USB-A specifies 10 N minimum extraction when new, cheap hubs hold less
 RETENTION_RANGE = (4.0, 12.0)  # N, randomised per episode
@@ -615,8 +619,8 @@ class PlugUsbEnv(DirectRLEnv):
         down = 1.0 - torch.tanh(torch.clamp(s["depth"], min=0.0) / 0.01)
         insert = 1.0 + near + held * (2.0 + 2.0 * over * aligned + 2.0 * fine * aligned + 3.0 * fine * aligned * down)
         # phase 3, seated: let go with both grippers
-        release = 10.0 + 2.0 * self.gripper_opening().clamp(0, 1).mean(1)
-        phase = torch.where(self.success, torch.full_like(release, 15.0),
+        release = SEATED_LEVEL + 2.0 * self.gripper_opening().clamp(0, 1).mean(1)
+        phase = torch.where(self.success, torch.full_like(release, SUCCESS_LEVEL),
                             torch.where(self.was_out & s["seated"], release, torch.where(self.was_out, insert, pull)))
         first = self.success & ~self.succeeded
         self.succeeded |= self.success
