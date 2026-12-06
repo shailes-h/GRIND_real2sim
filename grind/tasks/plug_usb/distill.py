@@ -70,8 +70,11 @@ def export(runner, env, out: Path):
     (out / "policy.json").write_text(json.dumps(dict(
         cameras=cams, image_width=image.width, image_height=image.height, action_scale=env.cfg.action_scale,
         episode_s=env.episode_s(), gripper_step=GRIPPER_STEP, rate_hz=1.0 / (env.cfg.sim.dt * env.cfg.decimation),
-        proprio=["joint angles (left 1-6, right 1-6), gripper openings (left, right)", "0.1 x their velocities",
-                 "last targets, same layout", "time / episode_s"]), indent=1))
+        history=env.cfg.history,
+        proprio=["one step: joint angles (left 1-6, right 1-6), gripper openings (left, right)", "0.1 x their velocities",
+                 "last targets, same layout", "time / episode_s",
+                 "then the previous `history` steps, newest first (an episode's first step repeated before it)",
+                 "then the previous `history` actions, newest first (zero before the episode's first)"]), indent=1))
 
 
 def main():
@@ -97,10 +100,13 @@ def main():
     from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper
     from isaaclab_rl.rsl_rl.utils import check_rsl_rl_version, create_rsl_rl_runner, handle_deprecated_rsl_rl_cfg
 
-    from .env import PlugUsbEnv, make_cfg, replay_episodes
+    from .env import ACTIONS, OBSERVATIONS, PlugUsbEnv, make_cfg, replay_episodes
 
     torch.manual_seed(args.seed)
     cfg = make_cfg(str(args.scene), num_envs=args.num_envs, cameras=True)
+    width = torch.load(args.teacher, map_location="cpu", weights_only=False)["actor_state_dict"]["mlp.0.weight"].shape[1]
+    cfg.history = (width - OBSERVATIONS) // (OBSERVATIONS + ACTIONS)    # the teacher's; the student gets the same
+    cfg.observation_space = width
     if args.demo:
         replay_episodes(cfg, str(args.demo))
     cfg.seed = args.seed

@@ -51,12 +51,20 @@ def main():
 
     import torch
 
-    from .env import PlugUsbEnv, make_cfg, replay_episodes
+    from .env import ACTIONS, OBSERVATIONS, PlugUsbEnv, make_cfg, replay_episodes
 
     cfg = make_cfg(str(args.scene), num_envs=args.num_envs, cameras=cameras,
                    **({} if args.student is not None or args.video is None else dict(image_scale=0.5)))
     if args.demo:
         replay_episodes(cfg, str(args.demo), demo_fraction=0.0)       # every episode from the recorded start
+    if args.teacher:                           # the history the checkpoint was trained with, from its input width
+        import torch
+        width = torch.load(args.teacher, map_location="cpu", weights_only=False)["actor_state_dict"]["mlp.0.weight"].shape[1]
+        cfg.history = (width - OBSERVATIONS) // (OBSERVATIONS + ACTIONS)
+        cfg.observation_space = width
+    elif args.student:
+        cfg.history = json.loads((args.student / "policy.json").read_text()).get("history", 0)
+        cfg.observation_space = OBSERVATIONS * (cfg.history + 1) + ACTIONS * cfg.history
     if args.demo and args.drill:
         cfg.drill_fraction, cfg.drill_window_s, cfg.drill_noise = 1.0, tuple(args.drill), args.drill_noise
     if args.no_randomise:

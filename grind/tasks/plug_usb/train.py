@@ -45,6 +45,30 @@ def agent_cfg(out: Path, iterations: int, steps: int, init_std: float = 0.2):
     return TeacherCfg()
 
 
+def widen(checkpoint: Path, out: Path, one_step: int, history: int) -> bool:
+    """Give a checkpoint trained without history the inputs of `history` (see `env.observation_size`): the new
+    inputs start with zero weight, so policy and value are unchanged; their normalisers copy the present
+    observation's (actions: mean 0, std 1).  Writes `out`; False if the checkpoint already has these inputs."""
+    import torch
+    from .env import ACTIONS, observation_size
+    c = torch.load(checkpoint, map_location="cpu", weights_only=False)
+    old = c["actor_state_dict"]["mlp.0.weight"].shape[1]
+    new = observation_size(one_step, history)
+    if old == new:
+        return False
+    assert old == one_step, f"can only widen a checkpoint without history ({old} inputs, expected {one_step})"
+    for key in ("actor_state_dict", "critic_state_dict"):
+        sd = c[key]
+        w = sd["mlp.0.weight"]
+        sd["mlp.0.weight"] = torch.cat([w, torch.zeros(w.shape[0], new - old)], 1)
+        for stat, blank in (("_mean", 0.0), ("_var", 1.0), ("_std", 1.0)):
+            v = sd[f"obs_normalizer.{stat}"]
+            sd[f"obs_normalizer.{stat}"] = torch.cat([v.repeat(1, history + 1), torch.full((1, ACTIONS * history), blank)], 1)
+    del c["optimizer_state_dict"]
+    torch.save(c, out)
+    return True
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("scene", type=Path)
@@ -63,6 +87,9 @@ def main():
     ap.add_argument("--drill-noise", type=float, default=0.01, help="rad, std of the drills' right-arm target jolt")
     ap.add_argument("--init-std", type=float, default=0.2,
                     help="initial exploration noise (actions); the port's ~0.6 mm clearance wants it small")
+    ap.add_argument("--history", type=int, default=3, help="past observations and actions the policy sees")
+    ap.add_argument("--gripper-std", type=float,
+                    help="exploration noise of the two gripper actions (also on --resume): opening both takes big steps")
     args = ap.parse_args()
 
     import warp as wp
@@ -79,6 +106,9 @@ def main():
     torch.manual_seed(args.seed)
     cfg = make_cfg(str(args.scene), num_envs=args.num_envs, demo_path=str(args.demo) if args.demo else None)
     cfg.seed = args.seed
+    cfg.history = args.history
+    from .env import OBSERVATIONS, observation_size
+    cfg.observation_space = observation_size(OBSERVATIONS, args.history)
     if args.prior:
         assert args.demo, "--prior needs --demo"
         cfg.prior_path = str(args.demo)
@@ -95,8 +125,17 @@ def main():
     args.out.mkdir(parents=True, exist_ok=True)
     runner = create_rsl_rl_runner(env, agent, log_dir=str(args.out))
     if args.resume:
-        runner.load(str(args.resume))
+        wide = args.out / f"widened_{args.resume.name}"
+        if widen(args.resume, wide, OBSERVATIONS, args.history):    # more history than it was trained with
+            runner.load(str(wide), load_cfg=dict(actor=True, critic=True, iteration=True))
+            print(f"resumed {args.resume} with history {args.history} (new inputs start at zero weight)")
+        else:
+            runner.load(str(args.resume))
         env.unwrapped.prior_step0 = runner.current_learning_iteration * args.steps
+    if args.gripper_std is not None:         # the actor's per-action std: the last two actions are the grippers
+        stds = [m for m in runner.alg.actor.modules() if hasattr(m, "std_param")]
+        assert len(stds) == 1, "expected one Gaussian std in the actor"
+        stds[0].std_param.data[12:] = args.gripper_std
     runner.learn(num_learning_iterations=args.iterations, init_at_random_ep_len=True)
     env.close()
     app.close()

@@ -113,6 +113,8 @@ def main():
         for a, arm in enumerate(("left", "right")):
             rig.move(arm, start[7 * a:7 * a + 7], None)
         targets = np.concatenate([start[0:6], start[7:13], [start[6], start[13]]])     # policy layout
+        history = spec.get("history", 0)        # past steps and actions, newest first (as in sim training)
+        past, past_actions = None, [np.zeros(14, np.float32)] * history
         t0 = time.monotonic()
         for k in range(int(seconds * RATE)):
             obs = {arm: rig.obs(arm) for arm in ("left", "right")}
@@ -120,11 +122,15 @@ def main():
             q = np.concatenate([state[0:6], state[7:13], [state[6], state[13]]])
             dq = np.concatenate([obs["left"]["joint_vel"][:6], obs["right"]["joint_vel"][:6],
                                  obs["left"]["gripper_vel"], obs["right"]["gripper_vel"]])
-            proprio = np.concatenate([q, 0.1 * dq, targets, [k / RATE / spec["episode_s"]]]).astype(np.float32)
+            now = np.concatenate([q, 0.1 * dq, targets, [k / RATE / spec["episode_s"]]]).astype(np.float32)
+            past = [now] * history if past is None else past          # the first step fills the history
+            proprio = np.concatenate([now, *past, *past_actions]).astype(np.float32)
             frames = {name: cam.frame() for name, cam in cameras.items()}
             images = [image(frames[name], size).to(device) for name in spec["cameras"]]
             with torch.no_grad():
                 action = policy(torch.from_numpy(proprio)[None].to(device), images)[0].clamp(-1, 1).cpu().numpy()
+            if history:
+                past, past_actions = [now] + past[:-1], [action.astype(np.float32)] + past_actions[:-1]
             new = targets.copy()
             new[:12] += spec["action_scale"] * action[:12]
             new[12:] = np.clip(targets[12:] + spec["gripper_step"] * action[12:], 0.0, 1.0) if "gripper_step" in spec \

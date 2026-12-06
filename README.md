@@ -147,13 +147,17 @@ $GRIND_LAB_PYTHON -m grind.tasks.plug_usb.evaluate runs/live/scenes/plug_usb/sce
   `--prior-hold` iterations and then fades out over `--prior-decay`; while it lasts, following it is rewarded
   too. After that the policy acts alone, as on the robot. With the full prior and the untrained policy's
   exploration noise (0.2), 64 % of episodes from the recorded start get the plug out (98 % with no noise).
+- **History** (`--history 3`): the policy sees the present observation, the last 3 and its last 3 actions. A
+  checkpoint trained without history is widened on `--resume` (new inputs start at zero weight, same policy).
+- Once the plug is seated, each gripper pays as it opens up to the released mark; a held success pays most.
+  `--gripper-std` sets the exploration noise of the two gripper actions apart from the arms' (`--init-std`).
 - **Exploration noise matters at the port.** With the full prior from states after the pull, 21 % of episodes
   succeed; Gaussian action noise of 0.05 (1.5 mrad per step) brings that to 2 %, and 0.2 to 0 %. The port leaves
   about 0.6 mm. `--init-std` sets the policy's starting noise (default 0.2).
 - **Insertion drills** (`--drill 0.8` with `--demo`): that share of episodes starts in the replay's last seconds
   before the plug went back in (56.4–60 s), the right arm's targets jolted by `--drill-noise` rad per joint
-  (default 0.01, about 5 mm at the plug), with no prior. Every drill ends 8 s after the window. When drills succeed
-  70 % of the time (running mean), the window reaches back 1 s, down to 3 s after the plug came out. The logs
+  (default 0.01, about 5 mm at the plug), with no prior. Every drill ends 8 s after the window. When 70 % of
+  4096 drills started in the present window succeed, the window reaches back 1 s, down to 3 s after the plug came out. The logs
   show `drill_success` and `drill_from_s`. `evaluate --drill FROM TO [--drill-noise R]` measures the same thing.
 - With `--demo`, the policy keeps the replay's clock: an episode started at a replay state is that far into
   the task, and every episode ends 5 s after the replay's last frame (about 95 s from the recorded start).
@@ -172,7 +176,8 @@ $GRIND_LAB_PYTHON -m grind.tasks.plug_usb.evaluate runs/live/scenes/plug_usb/sce
   - the top and both wrist cameras, rendered at their measured poses and lenses at 128 × 96, with colour, brightness and noise randomised;
   - joint angles and velocities;
   - its last targets;
-  - the time.
+  - the time;
+  - the same proprioception for the last 3 steps and its last 3 actions (`--history`, set by the teacher).
 - Network: a frozen DINOv3 ViT-S/16 (21.6 M parameters, the smallest DINOv3, weights from Hugging Face, gated)
   shared by the cameras, a small trained head per camera that keeps the patch grid, then an MLP; about 1 M
   trained parameters. `--encoder cnn` uses one small CNN per camera instead. The encoder adds about 35 ms per

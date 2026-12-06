@@ -79,15 +79,17 @@ HUB_XY_NOISE = 0.02            # m, half-range of the hub's start position aroun
 HUB_YAW_NOISE = math.radians(10.0)
 DEMO_FRACTION = 0.5            # of resets that start from a ground-truth replay state (when given)
 DEMO_FOCUS = 0.5               # of those, the share started in the insertion window (plug out, not yet reseated)
-DRILL_ADVANCE = 0.7            # drill success (running mean) at which the drill window reaches back
+DRILL_ADVANCE = 0.7            # drill success, in the present window, at which the window reaches back
+DRILL_JUDGE = 4096             # drills finished in the present window before it is judged
 DRILL_STEP_S = 1.0             # s it reaches back each time
 DRILL_EARLIEST_S = 3.0         # s after the replay's plug came out: as far back as drills start
 INSERT_WINDOW_S = 20.0         # s after the replay's plug first came out (it was reseated 25 s after)
 SUCCESS_BONUS = 10.0
+HISTORY = 3                    # past steps each policy sees besides the present one (observations and actions)
 # Per-step phase reward levels: pulling pays at most 3, inserting at most 11 (`_get_rewards`); seated must pay more
 # than the best insertion step, or hovering aligned just above the port pays more than seating the plug.
 SEATED_LEVEL = 12.0
-SUCCESS_LEVEL = 16.0
+SUCCESS_LEVEL = 20.0
 REACH_SCALE = 0.03             # m
 RETENTION_FORCE = 8.0          # N; USB-A specifies 10 N minimum extraction when new, cheap hubs hold less
 RETENTION_RANGE = (4.0, 12.0)  # N, randomised per episode
@@ -185,6 +187,7 @@ class PlugUsbEnvCfg(DirectRLEnvCfg):
     cable_armature: float = CABLE_ARMATURE
     terminate_on_success: bool = False
     retention_force: float = RETENTION_FORCE
+    history: int = HISTORY
     retention_range: tuple[float, float] | None = RETENTION_RANGE     # None: always `retention_force`
     prior_path: str | None = None   # states.npz of a successful ground-truth replay: its `targets` are the action prior
     prior_hold: int = 0             # env steps at full prior weight ...
@@ -244,6 +247,13 @@ def camera_cfgs(scene: dict, scale: float = IMAGE_SCALE) -> dict:
 
 
 OBSERVATIONS = 14 + 14 + 14 + 6 + 7 + 3 + 3 + 3 + 3 + 3 + 6       # see `PlugUsbEnv._get_observations`
+PROPRIO = 14 + 14 + 14 + 1     # the student's proprioception, one step
+ACTIONS = 14
+
+
+def observation_size(one_step: int, history: int) -> int:
+    """The present observation, the last `history` ones and the last `history` actions."""
+    return one_step * (history + 1) + ACTIONS * history
 
 
 def replay_episodes(cfg: PlugUsbEnvCfg, demo_path: str, demo_fraction: float = DEMO_FRACTION) -> PlugUsbEnvCfg:
@@ -279,12 +289,12 @@ def make_cfg(scene_path: str, num_envs: int = 16, cameras: bool = False, image_s
                                   visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.32, 0.2, 0.12))),
         init_state=AssetBaseCfg.InitialStateCfg(pos=(0.35, -0.21, scene["table_z"] - 0.02)),
     )
-    cfg.observation_space = OBSERVATIONS
     if cameras:
         for name, cam in camera_cfgs(scene, image_scale).items():
             setattr(cfg.scene, f"{name}_camera", cam)
     for k, v in overrides.items():
         setattr(cfg, k, v)
+    cfg.observation_space = observation_size(OBSERVATIONS, cfg.history)
     return cfg
 
 
@@ -364,8 +374,19 @@ class PlugUsbEnv(DirectRLEnv):
             out_k = int(self.demo["was_out"].nonzero()[0, 0])
             self.insert_window = (out_k, min(out_k + int(INSERT_WINDOW_S * 30), len(self.demo["was_out"])))
         self.drill = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        # history: the last `cfg.history` observations and actions, newest first; filled with the first
+        # observation (and zero actions) of each episode
+        h = self.cfg.history
+        self.hist_obs = torch.zeros(self.num_envs, h, OBSERVATIONS, device=self.device)
+        self.hist_prop = torch.zeros(self.num_envs, h, PROPRIO, device=self.device)
+        self.hist_act = torch.zeros(self.num_envs, h, ACTIONS, device=self.device)
+        self.hist_fresh = torch.ones(self.num_envs, dtype=torch.bool, device=self.device)
+        self.last_obs = torch.zeros(self.num_envs, OBSERVATIONS, device=self.device)
+        self.last_prop = torch.zeros(self.num_envs, PROPRIO, device=self.device)
         self.end_k = torch.full((self.num_envs,), 2 ** 62, dtype=torch.long, device=self.device)
         self.drill_success = 0.0
+        self.drill_window = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)   # window id at start
+        self.window_id, self.window_done, self.window_won = 0, 0, 0
         self.drill_k = (int(cfg.drill_window_s[0] * 30), int(cfg.drill_window_s[1] * 30))
         self.drill_earliest = self.insert_window[0] + int(DRILL_EARLIEST_S * 30)
         self.ref_len = len(self.prior) if self.prior is not None else len(self.demo["targets"]) if self.demo is not None else 0
@@ -511,6 +532,10 @@ class PlugUsbEnv(DirectRLEnv):
 
     def _pre_physics_step(self, actions: torch.Tensor):
         self.actions = torch.nan_to_num(actions).clamp(-1.0, 1.0)
+        if self.cfg.history:                   # the observation this action answered, and the action, into history
+            self.hist_obs = torch.cat([self.last_obs[:, None], self.hist_obs[:, :-1]], 1)
+            self.hist_prop = torch.cat([self.last_prop[:, None], self.hist_prop[:, :-1]], 1)
+            self.hist_act = torch.cat([self.actions[:, None], self.hist_act[:, :-1]], 1)
         self.targets[:, :12] += self.cfg.action_scale * self.actions[:, :12]
         limits = self.robot.data.soft_joint_pos_limits.torch[:, self.arm_ids]        # the real arm cannot go further
         self.targets[:, :12] = torch.maximum(torch.minimum(self.targets[:, :12], limits[..., 1]), limits[..., 0])
@@ -584,9 +609,18 @@ class PlugUsbEnv(DirectRLEnv):
                                       self.episode_length_buf.float() / self.max_episode_length,
                                       self.ref_k.float() / max(self.ref_len, 1),
                                       self.beta * (~self.drill).float()], 1)], 1)
-        out = {"policy": torch.nan_to_num(obs, 0.0, 0.0, 0.0)}    # a broken copy (see `is_broken`) restarts
+        obs = torch.nan_to_num(obs, 0.0, 0.0, 0.0)                 # a broken copy (see `is_broken`) restarts
+        prop = torch.nan_to_num(torch.cat([arm_q, 0.1 * arm_dq, self.targets, self.clock()[:, None]], 1), 0.0, 0.0, 0.0)
+        fresh = self.hist_fresh
+        if fresh.any():                        # a new episode: its history is its first observation, no actions
+            self.hist_obs[fresh] = obs[fresh, None]
+            self.hist_prop[fresh] = prop[fresh, None]
+            self.hist_act[fresh] = 0.0
+            self.hist_fresh[:] = False
+        self.last_obs, self.last_prop = obs, prop
+        out = {"policy": torch.cat([obs, self.hist_obs.flatten(1), self.hist_act.flatten(1)], 1)}
         if self.wrist_cameras:                 # the student: what the real robot has
-            out["proprio"] = torch.cat([arm_q, 0.1 * arm_dq, self.targets, self.clock()[:, None]], 1)
+            out["proprio"] = torch.cat([prop, self.hist_prop.flatten(1), self.hist_act.flatten(1)], 1)
             for name in ("top", "left_wrist", "right_wrist"):
                 out[name] = self._image(name)
         return out
@@ -635,8 +669,8 @@ class PlugUsbEnv(DirectRLEnv):
         aligned = 1.0 - torch.tanh(s["tilt"] / math.radians(15.0))
         down = 1.0 - torch.tanh(torch.clamp(s["depth"], min=0.0) / 0.01)
         insert = 1.0 + near + held * (2.0 + 2.0 * over * aligned + 2.0 * fine * aligned + 3.0 * fine * aligned * down)
-        # phase 3, seated: let go with both grippers
-        release = SEATED_LEVEL + 2.0 * self.gripper_opening().clamp(0, 1).mean(1)
+        # phase 3, seated: let go with both grippers, each paying until it counts as released (at most 16 < 20)
+        release = SEATED_LEVEL + 2.0 * (self.gripper_opening() / RELEASED).clamp(0, 1).sum(1)
         phase = torch.where(self.success, torch.full_like(release, SUCCESS_LEVEL),
                             torch.where(self.was_out & s["seated"], release, torch.where(self.was_out, insert, pull)))
         first = self.success & ~self.succeeded
@@ -719,12 +753,16 @@ class PlugUsbEnv(DirectRLEnv):
             end_k[:] = self.ref_len - 1 + self.cfg.end_tail
         # drills: how the last ones went (running mean; reach back when they mostly succeed), then new ones
         was_drill = self.drill[env_ids]
-        if was_drill.any():
-            rate = float(self.succeeded[env_ids][was_drill].float().mean())
-            self.drill_success = 0.95 * self.drill_success + 0.05 * rate
-            if self.drill_success > DRILL_ADVANCE and self.drill_k[0] > self.drill_earliest:
-                self.drill_k = (max(self.drill_k[0] - int(DRILL_STEP_S * 30), self.drill_earliest), self.drill_k[1])
-                self.drill_success = 0.0
+        judged = was_drill & (self.drill_window[env_ids] == self.window_id)     # started in the present window
+        if judged.any():
+            self.window_done += int(judged.sum())
+            self.window_won += int(self.succeeded[env_ids][judged].sum())
+            self.drill_success = self.window_won / self.window_done
+            if self.window_done >= DRILL_JUDGE:
+                if self.drill_success > DRILL_ADVANCE and self.drill_k[0] > self.drill_earliest:
+                    self.drill_k = (max(self.drill_k[0] - int(DRILL_STEP_S * 30), self.drill_earliest), self.drill_k[1])
+                    self.window_id += 1
+                self.window_done = self.window_won = 0
         drill = torch.zeros(n, dtype=torch.bool, device=self.device)
         if self.demo is not None and self.cfg.drill_fraction > 0:
             drill = torch.rand(n, device=self.device) < self.cfg.drill_fraction
@@ -758,6 +796,8 @@ class PlugUsbEnv(DirectRLEnv):
         self.ref_k[env_ids] = ref_k
         self.end_k[env_ids] = end_k
         self.drill[env_ids] = drill
+        self.drill_window[env_ids] = self.window_id
+        self.hist_fresh[env_ids] = True
         self.success_steps[env_ids] = 0
         self.success[env_ids] = False
         self.succeeded[env_ids] = False
@@ -786,6 +826,7 @@ class PlugUsbEnv(DirectRLEnv):
         self.robot.set_joint_position_target_index(target=state["robot_q"], env_ids=env_ids)
         self.targets[env_ids] = state["targets"]
         self.was_out[env_ids] = state["was_out"].bool()
+        self.hist_fresh[env_ids] = True
         self.success_steps[env_ids] = 0
         self.success[env_ids] = False
         self.succeeded[env_ids] = False
