@@ -120,17 +120,18 @@ $GRIND_LAB_PYTHON -m grind.tasks.plug_usb.check_success runs/live/scenes/plug_us
 $GRIND_LAB_PYTHON -m grind.tasks.plug_usb.train runs/live/scenes/plug_usb/scene.json --num-envs 16384 --steps 24 \
     --demo runs/live/scenes/plug_usb/replay/states.npz --prior --out runs/live/policies/plug_usb/teacher
 $GRIND_LAB_PYTHON -m grind.tasks.plug_usb.evaluate runs/live/scenes/plug_usb/scene.json \
-    --teacher runs/live/policies/plug_usb/teacher/model_1499.pt --num-envs 512
+    --teacher runs/live/policies/plug_usb/teacher/model_1999.pt --demo runs/live/scenes/plug_usb/replay/states.npz
 $GRIND_LAB_PYTHON -m grind.tasks.plug_usb.distill runs/live/scenes/plug_usb/scene.json \
-    --teacher runs/live/policies/plug_usb/teacher/model_1499.pt --num-envs 256 \
+    --teacher runs/live/policies/plug_usb/teacher/model_1999.pt --num-envs 256 \
     --demo runs/live/scenes/plug_usb/replay/states.npz --out runs/live/policies/plug_usb/student
 $GRIND_LAB_PYTHON -m grind.tasks.plug_usb.evaluate runs/live/scenes/plug_usb/scene.json \
-    --student runs/live/policies/plug_usb/student/export --num-envs 64
+    --student runs/live/policies/plug_usb/student/export --demo runs/live/scenes/plug_usb/replay/states.npz --num-envs 64
 ```
 
 **Teacher**
 - PPO on privileged state: joints, hub, plug and task progress.
-- Actions are joint-target steps of at most 0.03 rad per arm joint at 30 Hz, plus the gripper openings.
+- Actions are target steps at 30 Hz: at most 0.03 rad per arm joint and 0.15 of the gripper opening (the
+  teleoperator's fastest gripper command was 0.14 per frame).
 - Each episode starts either at the recorded start, with the hub moved ±2 cm and ±10°, or at a GT replay state.
 - Randomised per episode: the hub's pose and the plug's retention force (4–12 N).
 - The reward follows the task's phases:
@@ -140,11 +141,15 @@ $GRIND_LAB_PYTHON -m grind.tasks.plug_usb.evaluate runs/live/scenes/plug_usb/sce
 
   Each phase pays more than the one before, success pays most, and the first success adds a bonus. Lifting and
   inserting pay only while the right gripper holds the plug, so knocking it out pays less than pulling it.
-- **Action prior** (`--prior`, after [APEX](https://github.com/marmotlab/APEX)): the joint targets of the
-  successful replay pull the policy's targets toward the replay's frame the episode is at, shifted for the
-  episode's hub pose. The pull is full for `--prior-hold` iterations and then fades out over `--prior-decay`;
-  while it lasts, following it is rewarded too. After that the policy acts alone, as on the robot. Episodes run
-  to 5 s after the replay's end, wherever they start (about 95 s from the recorded start).
+- **Action prior** (`--prior`, after [APEX](https://github.com/marmotlab/APEX)): after each policy step, the
+  targets are pulled half way toward the successful replay's targets at the frame the episode is at, shifted
+  for the episode's hub pose. That is APEX's added PD term, applied to step-wise targets. The pull is full for
+  `--prior-hold` iterations and then fades out over `--prior-decay`; while it lasts, following it is rewarded
+  too. After that the policy acts alone, as on the robot. With the full prior and the untrained policy's
+  exploration noise (0.2), 64 % of episodes from the recorded start get the plug out (98 % with no noise).
+- With `--demo`, the policy keeps the replay's clock: an episode started at a replay state is that far into
+  the task, and every episode ends 5 s after the replay's last frame (about 95 s from the recorded start).
+  `evaluate` takes the same `--demo` and starts every episode at the recorded start.
 - Throughput (1× RTX 5090, 240 Hz physics, 30 Hz policy):
 
 | Copies | Policy steps/s |

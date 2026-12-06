@@ -7,7 +7,8 @@ Before: the follower servers are running, the scene is reset (the plug in the hu
 recording started it), and someone is at the e-stop.  The arms first move (slowly, planned and checked) to the
 policy's start pose; then the policy runs at 30 Hz for at most `--seconds`.  It sees what it saw in simulation:
 the three cameras scaled to 128 x 96, joint angles and velocities, its last targets and the time.  Its actions
-change the joint targets by at most `ACTION_SCALE` per step; the grippers take its opening directly.
+change the joint targets by at most `action_scale` per step and the gripper openings by at most `gripper_step`
+(policy.json; older policies without it set the openings directly).
 
 Every target is checked before it is sent (`grind.live.robot`: joint limits, links above the table, the arms
 apart, fingertips above the table) and the run stops, holding where it is, if a check fails, an arm lags its
@@ -126,7 +127,8 @@ def main():
                 action = policy(torch.from_numpy(proprio)[None].to(device), images)[0].clamp(-1, 1).cpu().numpy()
             new = targets.copy()
             new[:12] += spec["action_scale"] * action[:12]
-            new[12:] = 0.5 * (action[12:] + 1.0)
+            new[12:] = np.clip(targets[12:] + spec["gripper_step"] * action[12:], 0.0, 1.0) if "gripper_step" in spec \
+                else 0.5 * (action[12:] + 1.0)
             command = np.concatenate([new[0:6], [new[12]], new[6:12], [new[13]]])           # robot layout
             for a, arm in enumerate(("left", "right")):
                 rig.check(arm, command[None], None)

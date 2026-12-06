@@ -53,6 +53,8 @@ def export(runner, env, out: Path):
     import json
 
     import torch
+
+    from .env import GRIPPER_STEP
     out.mkdir(parents=True, exist_ok=True)
     student = runner.alg.get_policy()
     cams = list(student.obs_groups_2d)
@@ -67,7 +69,7 @@ def export(runner, env, out: Path):
     jit.save(str(out / "student_jit.pt"))
     (out / "policy.json").write_text(json.dumps(dict(
         cameras=cams, image_width=image.width, image_height=image.height, action_scale=env.cfg.action_scale,
-        episode_s=env.cfg.episode_length_s, rate_hz=1.0 / (env.cfg.sim.dt * env.cfg.decimation),
+        episode_s=env.episode_s(), gripper_step=GRIPPER_STEP, rate_hz=1.0 / (env.cfg.sim.dt * env.cfg.decimation),
         proprio=["joint angles (left 1-6, right 1-6), gripper openings (left, right)", "0.1 x their velocities",
                  "last targets, same layout", "time / episode_s"]), indent=1))
 
@@ -95,10 +97,12 @@ def main():
     from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper
     from isaaclab_rl.rsl_rl.utils import check_rsl_rl_version, create_rsl_rl_runner, handle_deprecated_rsl_rl_cfg
 
-    from .env import PlugUsbEnv, make_cfg
+    from .env import PlugUsbEnv, make_cfg, replay_episodes
 
     torch.manual_seed(args.seed)
-    cfg = make_cfg(str(args.scene), num_envs=args.num_envs, cameras=True, demo_path=str(args.demo) if args.demo else None)
+    cfg = make_cfg(str(args.scene), num_envs=args.num_envs, cameras=True)
+    if args.demo:
+        replay_episodes(cfg, str(args.demo))
     cfg.seed = args.seed
     env = RslRlVecEnvWrapper(PlugUsbEnv(cfg), clip_actions=1.0)
     agent = handle_deprecated_rsl_rl_cfg(agent_cfg(args.iterations, args.steps, args.encoder), check_rsl_rl_version())

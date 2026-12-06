@@ -66,8 +66,7 @@ def main():
     pose[2] += width / 2 + 0.002
     env.restore(state)
 
-    action = torch.zeros(len(cases), 14, device=env.device)
-    action[:, 12:] = 2.0 * state["targets"][:, 12:] - 1.0
+    action = torch.zeros(len(cases), 14, device=env.device)          # hold every target
     first_success = [None] * len(cases)
     s0 = env.task_state()
     out0 = s0["out"].tolist()

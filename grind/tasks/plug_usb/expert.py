@@ -246,7 +246,8 @@ class Plugger:
         turn = quat_box_minus(grasp_q, flange_q[:, 1]).norm(dim=1)
         on_approach = (from_line < ON_APPROACH) & (along > -0.005) & (along < PRE_GRASP + 0.01) & (turn < 0.1)
         at_grasp = (to_grasp.norm(dim=1) < AT_GOAL) & (turn < AT_GOAL_TURN)
-        closing = (env.targets[:, 13] < 0.2) & (to_grasp.norm(dim=1) < 0.01)
+        # once the right gripper has started to close at the grasp it keeps closing (it closes over a few steps)
+        closing = (env.targets[:, 13] < APPROACH_OPENING - 0.05) & (to_grasp.norm(dim=1) < 0.01)
         held = (env.targets[:, 13] < 0.2) & (opening[:, 1] < HELD) & \
             (torch.linalg.norm(env.tcp()[:, 1] - env.plug_grip_point(), dim=1) < HELD_DISTANCE)
         phase = torch.full_like(self.phase, REACH)
@@ -287,7 +288,7 @@ class Plugger:
         grip_right = torch.where(phase == RELEASE, 1.0, torch.where((phase == REACH) | (phase == GRASP), APPROACH_OPENING, 0.0))
         grip_left = torch.where(phase == RELEASE, 1.0, self.left_grip)
         action = torch.cat([dq_left / env.cfg.action_scale, dq_right / env.cfg.action_scale,
-                            2.0 * grip_left[:, None] - 1.0, 2.0 * grip_right[:, None] - 1.0], 1)
+                            env.gripper_action(torch.stack([grip_left.expand(n), grip_right], 1))], 1)
         return action.clamp(-1.0, 1.0)
 
     @staticmethod

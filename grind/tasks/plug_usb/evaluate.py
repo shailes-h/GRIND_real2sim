@@ -1,7 +1,7 @@
 """Success rate of a plug_usb policy in simulation, from the recorded start (hub pose randomised as in training).
 
     $GRIND_LAB_PYTHON -m grind.tasks.plug_usb.evaluate runs/live/scenes/plug_usb/scene.json \
-        --teacher runs/live/policies/plug_usb/teacher/model_1499.pt [--num-envs 512] [--video out.npz]
+        --teacher runs/live/policies/plug_usb/teacher/model_1999.pt --demo runs/live/scenes/plug_usb/replay/states.npz
     $GRIND_LAB_PYTHON -m grind.tasks.plug_usb.evaluate runs/live/scenes/plug_usb/scene.json \
         --student runs/live/policies/plug_usb/student/export [--num-envs 64]
     $GRIND_LAB_PYTHON -m grind.tasks.plug_usb.evaluate runs/live/scenes/plug_usb/scene.json \
@@ -27,6 +27,7 @@ def main():
     ap.add_argument("--num-envs", type=int, default=256)
     ap.add_argument("--no-randomise", action="store_true", help="the hub exactly where the recording started it")
     ap.add_argument("--out", type=Path, help="write the result here (json)")
+    ap.add_argument("--demo", type=Path, help="states.npz the policy was trained with: episodes on its clock (~95 s)")
     args = ap.parse_args()
 
     from isaaclab.app import AppLauncher
@@ -34,9 +35,11 @@ def main():
 
     import torch
 
-    from .env import PlugUsbEnv, make_cfg
+    from .env import PlugUsbEnv, make_cfg, replay_episodes
 
     cfg = make_cfg(str(args.scene), num_envs=args.num_envs, cameras=args.student is not None)
+    if args.demo:
+        replay_episodes(cfg, str(args.demo), demo_fraction=0.0)       # every episode from the recorded start
     if args.no_randomise:
         cfg.hub_xy_noise = cfg.hub_yaw_noise = 0.0
     env = PlugUsbEnv(cfg)

@@ -12,7 +12,8 @@ pose does not count.
 
 Control is the real robot's: joint position targets for six joints per arm through a PD servo with the real
 gains (gravity is compensated on the real arm and switched off on the simulated links), and a gripper
-opening in [0, 1] driving both fingers.  The policy acts at 30 Hz like the recordings.
+opening in [0, 1] driving both fingers.  The policy acts at 30 Hz like the recordings, moving each target by
+at most `action_scale` (joints) or `GRIPPER_STEP` (openings) per step.
 
 Episodes start at the recorded start (hub pose randomised by `HUB_XY_NOISE`, `HUB_YAW_NOISE`) or, with a
 `demo_path`, at a state of the ground-truth replay (`grind.tasks.plug_usb.replay --states`), so every phase of
@@ -23,11 +24,13 @@ more per step than any earlier one; the success state itself earns the most and 
 ends (ending the episode at success would make holding on, seated, pay more than letting go), and reaching it
 first adds `SUCCESS_BONUS`.
 
-Action prior (APEX, Sood et al. 2025): with a `prior_path`, the joint targets of a successful ground-truth
-replay pull the commanded targets toward the reference frame the episode is at: sent = (policy + b ref) / (1 + b),
-the target form of APEX's added PD term b Kp (ref - q).  The reference is shifted for the episode's hub pose
-(one damped least-squares step per arm), b decays from 1 to 0 over training (`prior_weight`), and an imitation
-reward, scaled by b, pays for following it.  With b = 0 the policy acts alone, as on the real robot.
+Action prior (APEX, Sood et al. 2025): with a `prior_path`, the targets of a successful ground-truth replay
+pull the policy's targets toward the replay's frame the episode is at, after the policy's own step:
+target += b PRIOR_PULL (ref - target).  APEX adds the PD term b Kp (ref - q) to the policy's; on step-wise
+targets that becomes this spring, which keeps the policy's random exploration near the reference while its
+steps still act.  The reference is shifted for the episode's hub pose (one damped least-squares step per arm),
+b decays from 1 to 0 over training (`prior_weight`), and an imitation reward, scaled by b, pays for following
+it.  With b = 0 the policy acts alone, as on the real robot.
 """
 from __future__ import annotations
 
@@ -56,6 +59,8 @@ IN_PORT_LATERAL = 0.003        # m, shell tip off a port's axis beyond which it 
 SUCCESS_HOLD = 15              # policy steps (0.5 s) the success state must last
 UPRIGHT = math.cos(math.radians(20.0))   # hub z axis . world z above this: the hub lies on its base
 IMITATION_SIGMA = 0.1          # rad, joint error scale of the imitation reward
+PRIOR_PULL = 0.5               # share of the gap to the reference the prior closes per step, at full weight
+GRIPPER_STEP = 0.15            # opening change per step at |action| = 1: the teleoperator's fastest (0.14 per frame)
 HELD_DISTANCE = 0.04           # m, right TCP to the plug body's centre (the GT grasp: 15-31 mm) ...
 HELD_OPENING = 0.3             # ... and the right gripper closed below this: the plug is in the grasp
 RELEASED = 0.35                # gripper opening above which a gripper counts as released (1 = open; holding the plug: 0.17)
@@ -221,6 +226,15 @@ def camera_cfgs(scene: dict, scale: float = IMAGE_SCALE) -> dict:
 
 
 OBSERVATIONS = 14 + 14 + 14 + 6 + 7 + 3 + 3 + 3 + 3 + 3 + 6       # see `PlugUsbEnv._get_observations`
+
+
+def replay_episodes(cfg: PlugUsbEnvCfg, demo_path: str, demo_fraction: float = DEMO_FRACTION) -> PlugUsbEnvCfg:
+    """Episodes on the ground-truth replay's clock: some start at its states (`demo_fraction`), all end 5 s after
+    its last frame (from the recorded start: ~95 s).  The policy observes that clock."""
+    cfg.demo_path, cfg.demo_fraction = demo_path, demo_fraction
+    cfg.end_tail = 150
+    cfg.episode_length_s = max(cfg.episode_length_s, 100.0)
+    return cfg
 
 
 def make_cfg(scene_path: str, num_envs: int = 16, cameras: bool = False, image_scale: float = IMAGE_SCALE,
@@ -449,13 +463,15 @@ class PlugUsbEnv(DirectRLEnv):
         self.targets[:, :12] += self.cfg.action_scale * self.actions[:, :12]
         limits = self.robot.data.soft_joint_pos_limits.torch[:, self.arm_ids]        # the real arm cannot go further
         self.targets[:, :12] = torch.maximum(torch.minimum(self.targets[:, :12], limits[..., 1]), limits[..., 0])
-        self.targets[:, 12:] = 0.5 * (self.actions[:, 12:] + 1.0)
+        self.targets[:, 12:] = (self.targets[:, 12:] + GRIPPER_STEP * self.actions[:, 12:]).clamp(0.0, 1.0)
         self.ref = None
         self.ref_k += 1
         if self.prior is not None:
             self.beta = self.prior_weight()
             if self.beta > 0:
                 self.ref = self.reference()
+                self.targets += self.beta * PRIOR_PULL * (self.ref - self.targets)
+                self.targets[:, :12] = torch.maximum(torch.minimum(self.targets[:, :12], limits[..., 1]), limits[..., 0])
 
     def _move_wrist_cameras(self):
         """The imported robot's links are instance proxies, so a camera cannot be parented to one: put each wrist
@@ -470,11 +486,10 @@ class PlugUsbEnv(DirectRLEnv):
     def _apply_action(self):
         if self.wrist_cameras:
             self._move_wrist_cameras()
-        sent = self.targets if self.ref is None else (self.targets + self.beta * self.ref) / (1.0 + self.beta)
         q = self.robot.data.joint_pos.torch.clone()
-        q[:, self.arm_ids] = sent[:, :12]
+        q[:, self.arm_ids] = self.targets[:, :12]
         for a in range(2):
-            q[:, self.finger_ids[a]] = (sent[:, 12 + a].clamp(0, 1) * self.stroke)[:, None]
+            q[:, self.finger_ids[a]] = (self.targets[:, 12 + a].clamp(0, 1) * self.stroke)[:, None]
         self.robot.set_joint_position_target_index(target=q)
         self._apply_retention()
 
@@ -519,11 +534,25 @@ class PlugUsbEnv(DirectRLEnv):
                                       torch.full_like(s["depth"], self.beta)], 1)], 1)
         out = {"policy": torch.nan_to_num(obs, 0.0, 0.0, 0.0)}    # a broken copy (see `is_broken`) restarts
         if self.wrist_cameras:                 # the student: what the real robot has
-            out["proprio"] = torch.cat([arm_q, 0.1 * arm_dq, self.targets,
-                                        (self.episode_length_buf.float() / self.max_episode_length)[:, None]], 1)
+            out["proprio"] = torch.cat([arm_q, 0.1 * arm_dq, self.targets, self.clock()[:, None]], 1)
             for name in ("top", "left_wrist", "right_wrist"):
                 out[name] = self._image(name)
         return out
+
+    def clock(self) -> torch.Tensor:
+        """(N,) time the robot has had since the task's start, as a share of `episode_s()`: with demo states the
+        replay's frame (an episode started mid-replay is that far in), else the episode's own time."""
+        if self.ref_len:
+            return self.ref_k.float() / self.ref_len
+        return self.episode_length_buf.float() / self.max_episode_length
+
+    def episode_s(self) -> float:
+        """The time `clock()` divides by, in seconds (the deployed policy's clock runs from the start)."""
+        return self.ref_len / 30.0 if self.ref_len else self.cfg.episode_length_s
+
+    def gripper_action(self, opening: torch.Tensor) -> torch.Tensor:
+        """(N, 2) gripper actions that move the targets toward these openings as fast as allowed."""
+        return ((opening - self.targets[:, 12:]) / GRIPPER_STEP).clamp(-1.0, 1.0)
 
     def _image(self, name: str) -> torch.Tensor:
         """(N, 3, H, W) in [0, 1], with per-episode colour gains, brightness and per-frame noise (sim-to-real)."""

@@ -33,8 +33,9 @@ def agent_cfg(out: Path, iterations: int, steps: int):
         empirical_normalization = False
         obs_groups = {"actor": ["policy"], "critic": ["policy"]}
         clip_actions = 1.0
+        # exploration noise 0.2: with 0.5 the untrained policy loses the plug under the full prior (out 7 % vs 64 %)
         actor = RslRlMLPModelCfg(hidden_dims=TEACHER_HIDDEN, activation="elu", obs_normalization=True,
-                                 distribution_cfg=RslRlMLPModelCfg.GaussianDistributionCfg(init_std=0.5))
+                                 distribution_cfg=RslRlMLPModelCfg.GaussianDistributionCfg(init_std=0.2))
         critic = RslRlMLPModelCfg(hidden_dims=TEACHER_HIDDEN, activation="elu", obs_normalization=True)
         algorithm = RslRlPpoAlgorithmCfg(value_loss_coef=1.0, use_clipped_value_loss=True, clip_param=0.2,
                                          entropy_coef=0.002, num_learning_epochs=5, num_mini_batches=8,
@@ -69,7 +70,7 @@ def main():
     from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper
     from isaaclab_rl.rsl_rl.utils import check_rsl_rl_version, create_rsl_rl_runner, handle_deprecated_rsl_rl_cfg
 
-    from .env import PlugUsbEnv, make_cfg
+    from .env import PlugUsbEnv, make_cfg, replay_episodes
 
     torch.manual_seed(args.seed)
     cfg = make_cfg(str(args.scene), num_envs=args.num_envs, demo_path=str(args.demo) if args.demo else None)
@@ -80,9 +81,8 @@ def main():
         cfg.prior_hold, cfg.prior_decay = args.prior_hold * args.steps, args.prior_decay * args.steps
     if args.episode_s:
         cfg.episode_length_s = args.episode_s
-    if args.prior:              # episodes run to the replay's end (+5 s) wherever they start, so from the start: ~95 s
-        cfg.end_tail = 150
-        cfg.episode_length_s = max(cfg.episode_length_s, 100.0)
+    if args.demo:
+        replay_episodes(cfg, str(args.demo))
     env = RslRlVecEnvWrapper(PlugUsbEnv(cfg), clip_actions=1.0)
     agent = agent_cfg(args.out, args.iterations, args.steps)
     agent.seed = args.seed
