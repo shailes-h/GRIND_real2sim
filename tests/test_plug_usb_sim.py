@@ -33,3 +33,11 @@ def test_success_rule_on_built_states():
     rows = [json.loads(line) for line in run.stdout.splitlines() if line.startswith("{")]
     assert len(rows) == 7 and all(r["ok"] for r in rows), rows
     assert run.returncode == 0
+
+
+@pytest.mark.skipif(not LAB, reason="needs Isaac Lab's Python ($GRIND_LAB_PYTHON) for torch")
+def test_reward_levels_have_no_traps():
+    """Phase order, grasp, every step toward the goal and every sub-goal's step (grind.tasks.plug_usb.check_reward)."""
+    run = subprocess.run([LAB, "-m", "grind.tasks.plug_usb.check_reward"], capture_output=True, text=True, timeout=300,
+                         cwd=Path(__file__).resolve().parents[1])
+    assert run.returncode == 0, run.stdout + run.stderr

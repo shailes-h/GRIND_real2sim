@@ -150,6 +150,11 @@ $GRIND_LAB_PYTHON -m grind.tasks.plug_usb.evaluate runs/live/scenes/plug_usb/sce
 - **History** (`--history 3`): the policy sees the present observation, the last 3 and its last 3 actions. A
   checkpoint trained without history is widened on `--resume` (new inputs start at zero weight, same policy).
 - Once the plug is seated, each gripper pays as it opens up to the released mark; a held success pays most.
+- **Reward check** (`python -m grind.tasks.plug_usb.check_reward`, also a test): on 200k random task states, every
+  phase pays less than the next (pull < held insert < seated < success), losing the grasp never pays, no step
+  toward the goal lowers the reward, and each sub-goal (grasp, lift, over the port, fine-aligned, upright, down,
+  seat, open right, open left, hold) is worth a clear step. Both earlier reward bugs fail it. Training also logs
+  the insertion funnel: `out_in_grasp`, `over_port`, `fine_aligned`, `seated_after_out`, `seated_released`.
   `--gripper-std` sets the exploration noise of the two gripper actions apart from the arms' (`--init-std`).
 - **Exploration noise matters at the port.** With the full prior from states after the pull, 21 % of episodes
   succeed; Gaussian action noise of 0.05 (1.5 mrad per step) brings that to 2 %, and 0.2 to 0 %. The port leaves

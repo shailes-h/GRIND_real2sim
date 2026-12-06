@@ -51,6 +51,8 @@ from isaaclab.utils import configclass
 from isaaclab_physx.physics import PhysxCfg
 from isaaclab_physx.sim.schemas import PhysxArticulationCfg, PhysxCollisionCfg, PhysxRigidBodyCfg
 
+from .reward import RELEASED, phase_level
+
 SEAT_LATERAL = 0.0015          # m
 SEAT_DEPTH = 0.003             # m
 SEAT_TILT = math.radians(8.0)
@@ -63,7 +65,6 @@ PRIOR_PULL = 0.5               # share of the gap to the reference the prior clo
 GRIPPER_STEP = 0.15            # opening change per step at |action| = 1: the teleoperator's fastest (0.14 per frame)
 HELD_DISTANCE = 0.04           # m, right TCP to the plug body's centre (the GT grasp: 15-31 mm) ...
 HELD_OPENING = 0.3             # ... and the right gripper closed below this: the plug is in the grasp
-RELEASED = 0.35                # gripper opening above which a gripper counts as released (1 = open; holding the plug: 0.17)
 
 ARM_KP = (80.0, 80.0, 80.0, 10.0, 10.0, 10.0)      # N m/rad, the real controller (i2rt yam_v1.yml)
 ARM_KD = (5.0, 5.0, 5.0, 1.5, 1.5, 1.5)
@@ -86,11 +87,7 @@ DRILL_EARLIEST_S = 3.0         # s after the replay's plug came out: as far back
 INSERT_WINDOW_S = 20.0         # s after the replay's plug first came out (it was reseated 25 s after)
 SUCCESS_BONUS = 10.0
 HISTORY = 3                    # past steps each policy sees besides the present one (observations and actions)
-# Per-step phase reward levels: pulling pays at most 3, inserting at most 11 (`_get_rewards`); seated must pay more
-# than the best insertion step, or hovering aligned just above the port pays more than seating the plug.
-SEATED_LEVEL = 12.0
-SUCCESS_LEVEL = 20.0
-REACH_SCALE = 0.03             # m
+# Per-step phase reward levels: `reward` (ordered so that no phase pays more than the next; `check_reward`).
 RETENTION_FORCE = 8.0          # N; USB-A specifies 10 N minimum extraction when new, cheap hubs hold less
 RETENTION_RANGE = (4.0, 12.0)  # N, randomised per episode
 RETENTION_BAND = 0.003         # m above the seated position
@@ -655,29 +652,21 @@ class PlugUsbEnv(DirectRLEnv):
         self.success_steps = torch.where(done, self.success_steps + 1, torch.zeros_like(self.success_steps))
         self.success = self.success_steps >= SUCCESS_HOLD
         grip_dist = torch.linalg.norm(self.plug_grip_point() - self.tcp()[:, 1], dim=1)
-        near = 1.0 - torch.tanh(grip_dist / REACH_SCALE)
-        held = ((grip_dist < HELD_DISTANCE) & (self.gripper_opening()[:, 1] < HELD_OPENING)).float()
-        # phase 1, plug still in its first port: reach it, grasp it and pull it out (lifting pays only in the grasp)
+        held = (grip_dist < HELD_DISTANCE) & (self.gripper_opening()[:, 1] < HELD_OPENING)
         lift = torch.clamp((s["rel"][:, 2] - self.seat_z) / (self.top_z + OUT_HEIGHT - self.seat_z), 0.0, 1.0)
-        pull = near + 2.0 * held * lift
-        # phase 2, plug out: in the grasp, shell tip over a port, aligned, then down into it.  A plug knocked out
-        # of the grasp earns less than pulling it did (1 + near < 3), so knocking it out never pays.
-        # The port takes the shell only within ~0.6 mm of its axis, so a fine term pays for the last millimetre and
-        # going down pays only there (a coarse term alone barely changes between 1 mm and 0.3 mm off).
-        over = 1.0 - torch.tanh(s["lateral"] / 0.01)
-        fine = 1.0 - torch.tanh(s["lateral"] / 0.0015)
-        aligned = 1.0 - torch.tanh(s["tilt"] / math.radians(15.0))
-        down = 1.0 - torch.tanh(torch.clamp(s["depth"], min=0.0) / 0.01)
-        insert = 1.0 + near + held * (2.0 + 2.0 * over * aligned + 2.0 * fine * aligned + 3.0 * fine * aligned * down)
-        # phase 3, seated: let go with both grippers, each paying until it counts as released (at most 16 < 20)
-        release = SEATED_LEVEL + 2.0 * (self.gripper_opening() / RELEASED).clamp(0, 1).sum(1)
-        phase = torch.where(self.success, torch.full_like(release, SUCCESS_LEVEL),
-                            torch.where(self.was_out & s["seated"], release, torch.where(self.was_out, insert, pull)))
+        phase = phase_level(grip_dist=grip_dist, held=held, lift=lift, lateral=s["lateral"], tilt=s["tilt"],
+                            depth=s["depth"], opening=self.gripper_opening(), was_out=self.was_out, seated=s["seated"],
+                            success=self.success)                      # see `reward`
         first = self.success & ~self.succeeded
         self.succeeded |= self.success
         self.extras["log"] = dict(success=self.success.float().mean(), succeeded=self.succeeded.float().mean(),
                                   out=self.was_out.float().mean(), seated_after_out=(self.was_out & s["seated"]).float().mean(),
-                                  out_in_grasp=(self.was_out & (held > 0)).float().mean(),
+                                  out_in_grasp=(self.was_out & held).float().mean(),
+                                  # the insertion funnel, share of all envs now: in the grasp and over a port (1 cm),
+                                  # fine-aligned (1.5 mm, 8 deg), seated and released (success once held)
+                                  over_port=(self.was_out & held & (s["lateral"] < 0.01)).float().mean(),
+                                  fine_aligned=(self.was_out & held & (s["lateral"] < SEAT_LATERAL) & (s["tilt"] < SEAT_TILT)).float().mean(),
+                                  seated_released=(self.was_out & s["seated"] & s["released"]).float().mean(),
                                   success_after_pull=torch.tensor(self.success_after_pull, device=self.device),
                                   drill_success=torch.tensor(self.drill_success, device=self.device),
                                   drill_from_s=torch.tensor(self.drill_k[0] / 30.0, device=self.device),
