@@ -11,6 +11,8 @@ stages are automatic. Your job is to start them, watch them, and act only when t
 ## Start
 `source env.local.sh; $GRIND_HARNESS_PYTHON -m grind.rl.loop <task> --run <run> --from audit` (in the background).
 `--status` prints where the run is. `<run>/events.jsonl` gets a line at every stage start and end.
+If the user gave a time budget, pass it as `--add train '--max-hours H'`: training then ends by itself after H hours,
+with its checkpoint and `train_summary.json`.
 
 ## Watch (every 20-30 min; do not poll faster)
 In `<run>/status.json` → `stages.train.live`: `iteration`, `task_success`, `drill_success`, `dr_scale`,
@@ -24,7 +26,7 @@ Healthy run:
 
 ## Stall: `task_success` and `drill_frontier_from_s` both flat for 300 iterations
 1. Read the funnel in the log (the task's `task_log` names). Find the first funnel step that stays near zero.
-2. Allowed fixes. Stop the stage, then restart with `--from train` and `--resume` of the last checkpoint (edit the `train` stage's args in `stages.py`):
+2. Allowed fixes. Stop the loop, then restart it with `--from train --add train '--resume <run>/teacher/model_N.pt <knob> <value>'` (the last checkpoint; a later flag overrides the stage's own; never edit `stages.py`):
    - the funnel stops at a fine-contact step (insertion, alignment): lower `--init-std` (exploration too large for the clearance; 0.05 → 0.03);
    - grippers never open after the goal: raise `--gripper-std` (0.2 → 0.3);
    - the frontier never reaches the start while the prior still pulls: lengthen `--prior-hold`;

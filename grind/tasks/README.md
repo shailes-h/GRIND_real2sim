@@ -60,7 +60,7 @@ The reward is `0.1 × level + bonus − small penalties`. The level is where the
 4. **Every sub-goal is a clear step** (≥ 0.3 levels): grasp, lift, over the target, fine-aligned, upright, down, seated, each gripper opened, held success. A flat stretch is invisible to the policy.
 5. **The last phase is the release.** Once the object is in place, each gripper pays as it opens, up to the released mark. Otherwise a policy that seats the object and keeps holding it is paid as well as one that succeeds, and it never lets go.
 6. **The same reward in drills as in full episodes.** Drills only change where an episode starts. If a drill needs its own reward, the reward is wrong.
-7. **Along the GT the level rises** (no dip of more than 3 levels below its best so far) **and climbs** (≥ 5 levels from start to end). See `grind.rl.audit`. Smaller dips come from the demonstrator moving away from the goal within a phase (carrying the object off, backing up to realign); `audit.json` lists each one, and QA matches it to the GT video.
+7. **Along the GT the level rises** (its best over each second never falls more than 2 levels below its best so far) **and climbs** (≥ 5 levels from start to end). See `grind.rl.audit`. Smaller falls come from the demonstrator moving away from the goal within a phase (carrying the object off, searching); `audit.json` lists each fall of more than 1 level, and QA matches it to the GT video.
 8. **Penalties stay small**: under 0.01 per step at typical actions, so they never outweigh a sub-goal.
 
 ## The stages, and what each must leave

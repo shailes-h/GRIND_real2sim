@@ -16,7 +16,8 @@ Both curricula are saved beside every checkpoint (`model_N.curriculum.json`) and
 
 `--stop-at R` ends training once the task succeeds from the recorded start at rate R (running mean over finished
 episodes) with the prior gone and the randomisation at full range, for `--stop-patience` iterations: the teacher
-is done.  `train_summary.json` in `--out` records why it stopped and how long it took.
+is done.  `train_summary.json` in `--out` records why it stopped and how long it took.  To end a run early and
+cleanly (checkpoint, summary), create the file `<out>/STOP`.
 """
 from __future__ import annotations
 
@@ -102,7 +103,8 @@ def main():
     ap.add_argument("--drill", type=float, default=0.0,
                     help="share of episodes that are drills: start at replay states the start curriculum picks (with --demo)")
     ap.add_argument("--drill-noise", type=float, default=0.01, help="rad, std of the drills' arm target jolt")
-    ap.add_argument("--init-std", type=float, default=0.2, help="initial exploration noise (actions)")
+    ap.add_argument("--init-std", type=float,
+                    help="exploration noise of the arm actions (default 0.2); with --resume it replaces the checkpoint's")
     ap.add_argument("--history", type=int, default=3, help="past observations and actions the policy sees")
     ap.add_argument("--gripper-std", type=float,
                     help="exploration noise of the two gripper actions (also on --resume): opening both takes big steps")
@@ -149,7 +151,7 @@ def main():
     if args.end_on_success:
         cfg.terminate_on_success, cfg.success_value = True, 0.1 * task.SUCCESS_LEVEL / (1 - GAMMA)
     env = RslRlVecEnvWrapper(task.ENV(cfg), clip_actions=1.0)
-    agent = agent_cfg(args.out, args.iterations, args.steps, args.init_std)
+    agent = agent_cfg(args.out, args.iterations, args.steps, 0.2 if args.init_std is None else args.init_std)
     agent.experiment_name = f"{args.task}_teacher"
     agent.seed = args.seed
     agent = handle_deprecated_rsl_rl_cfg(agent, check_rsl_rl_version())
@@ -174,9 +176,11 @@ def main():
         if state.exists():
             env.unwrapped.load_curriculum_state(json.loads(state.read_text()))
             print(f"curricula continue from {state}")
+    stds = [m for m in runner.alg.actor.modules() if hasattr(m, "std_param")]
+    assert len(stds) == 1, "expected one Gaussian std in the actor"
+    if args.resume and args.init_std is not None:   # a resumed actor keeps its std unless told otherwise
+        stds[0].std_param.data[:12] = args.init_std
     if args.gripper_std is not None:         # the actor's per-action std: the last two actions are the grippers
-        stds = [m for m in runner.alg.actor.modules() if hasattr(m, "std_param")]
-        assert len(stds) == 1, "expected one Gaussian std in the actor"
         stds[0].std_param.data[12:] = args.gripper_std
 
     first_it = runner.current_learning_iteration
@@ -195,6 +199,8 @@ def main():
             raise Finished(f"task success >= {args.stop_at} for {args.stop_patience} iterations")
         if args.max_hours is not None and time.time() - t1 > args.max_hours * 3600:
             raise Finished(f"time budget of {args.max_hours} h")
+        if (args.out / "STOP").exists():
+            raise Finished("asked to stop (STOP file)")
 
     runner.logger.log = log_and_judge
     t1 = time.time()

@@ -7,8 +7,10 @@ Every frame of the successful replay is put back into the simulator, one copy pe
 replay's own targets; then the task's reward level (`task_level`) and its success rule (`task_success_now`) are
 read.  The ground truth does the task well, so along it:
 
-  rises      the level never falls more than `DIP` below the best it reached before (a fall is a trap: the reward
-             pays less for a step the demonstrator had to take, so the policy will not take it);
+  rises      the level, taken as its best over the last `SMOOTH_S`, never falls more than `DIP` below the best it
+             reached before (a lasting fall is a trap: the reward pays less for a step the demonstrator had to take,
+             so the policy will not take it).  Falls deeper than `LISTED` are listed in `dips` for QA to match
+             against the GT video: the demonstrator may simply move away from the goal for a while;
   climbs     the level ends at least `CLIMB` above where it started (the reward sees the task's progress at all);
   success    the rule is false at the start, true at the end, and once it holds for `SUCCESS_HOLD` frames it does not
              flicker off and on again before the end (the rule tells success from passing through it).
@@ -22,11 +24,11 @@ import argparse
 import json
 from pathlib import Path
 
-DIP = 3.0                      # levels (x 0.1 reward per step).  The GT itself moves away from the goal within a
-                               # phase (plug_usb: the teleoperator carries the plug 1.2 levels away from the port,
-                               # the inserter backs up 2.8 levels to realign); every dip is listed for QA to match
-                               # against the GT video.  A trap (a step the demonstrator had to take paying a phase
-                               # less) falls further.
+DIP = 2.0                      # levels (x 0.1 reward per step): plug_usb's GT falls 1.2 at most (the teleoperator
+                               # carries the plug away from the port for 18 s); a phase out of order falls further
+SMOOTH_S = 1.0                 # s: contact transients are not progress lost (plug_usb's inserter loses the fine
+                               # alignment on the port's rim for ~0.4 s at a time, 2.8 levels deep)
+LISTED = 1.0                   # levels: falls listed for QA
 CLIMB = 5.0                    # levels
 
 
@@ -58,8 +60,10 @@ def along_replay(env, demo: dict) -> dict:
 def judge(level, now, fps: float, hold: int) -> dict:
     import numpy as np
     level, now = np.asarray(level, float), np.asarray(now, bool)
-    best = np.maximum.accumulate(level)
-    dips = np.nonzero(best - level > DIP)[0]
+    w = max(1, round(SMOOTH_S * fps))
+    recent = np.lib.stride_tricks.sliding_window_view(np.concatenate([np.full(w - 1, level[0]), level]), w).max(1)
+    fall = np.maximum.accumulate(recent) - recent
+    dips = np.nonzero(fall > LISTED)[0]
     runs, held_from = [], None                  # success runs of >= hold frames
     k = 0
     while k < len(now):
@@ -81,14 +85,15 @@ def judge(level, now, fps: float, hold: int) -> dict:
             dip_spans[-1][1] = k
         else:
             dip_spans.append([k, k])
-    checks = dict(rises=len(dips) == 0, climbs=bool(level[-1] - level[0] >= CLIMB),
+    checks = dict(rises=bool(fall.max() <= DIP), climbs=bool(level[-1] - level[0] >= CLIMB),
                   success=bool(not now[0] and now[-1] and held_from is not None and not flicker))
     return dict(ok=all(checks.values()), checks=checks, start_level=round(float(level[0]), 3),
                 end_level=round(float(level[-1]), 3), max_level=round(float(level.max()), 3),
                 success_from_s=None if held_from is None else round(held_from / fps, 2),
                 success_runs_s=[[round(a / fps, 2), round(b / fps, 2)] for a, b in runs],
                 dips=[dict(from_s=round(a / fps, 2), to_s=round(b / fps, 2),
-                           worst=round(float((best - level)[a:b + 1].max()), 3)) for a, b in dip_spans])
+                           worst=round(float(fall[a:b + 1].max()), 3)) for a, b in dip_spans],
+                worst_fall=round(float(fall.max()), 3))
 
 
 def main():
@@ -150,7 +155,7 @@ def plot(result: dict, along: dict, path: Path):
     ax.set_xlabel("replay time (s)")
     ax.set_ylabel("level")
     ax.set_title(f"{result['task']}: reward along the ground truth ({'ok' if result['ok'] else 'FAILS: ' + ', '.join(k for k, v in result['checks'].items() if not v)}); "
-                 "green: success, red: dips")
+                 f"green: success, red: falls > {LISTED:g} (1 s best)")
     ax.legend(loc="upper left", fontsize=8)
     ax.grid(alpha=0.3)
     fig.tight_layout()

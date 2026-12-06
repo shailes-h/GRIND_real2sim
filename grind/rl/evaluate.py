@@ -93,6 +93,7 @@ def main():
         env.restore({key: v[k] for key, v in env.demo.items()})
         env.ref_k[:], env.dr[:] = k, 0.0
         obs = env._get_observations()
+    start_dr = env.dr[:, :3].clone()           # each copy's workpiece shift (x, y m; yaw rad) for its one episode
     nan = lambda: torch.full((n,), float("nan"), device=env.device)
     success_t, reached = nan(), {}
     done = torch.zeros(n, dtype=torch.bool, device=env.device)
@@ -111,7 +112,7 @@ def main():
             reached[name] = torch.where(torch.isnan(first) & hit & ~done, torch.full_like(first, t), first)
         success_t = torch.where(torch.isnan(success_t) & env.success & ~done, torch.full_like(success_t, t), success_t)
         done |= terminated | truncated
-        if done.all():
+        if (done | ~torch.isnan(success_t)).all():     # every copy has ended or succeeded: nothing left to measure
             break
     ok = ~torch.isnan(success_t)
     result = dict(task=args.task, policy=str(args.teacher or args.student or "zero"), envs=n,
@@ -120,10 +121,14 @@ def main():
                   milestones={name: float((~torch.isnan(v)).float().mean()) for name, v in reached.items()},
                   dr_scale=0.0 if args.no_randomise else args.dr_scale, start_s=args.start_s,
                   prior_weight=args.prior_weight, noise=args.noise, drill=args.drill,
-                  drill_noise=args.drill_noise if args.drill else None)
+                  drill_noise=args.drill_noise if args.drill else None,
+                  per_env=[dict(dr=[round(float(x), 4) for x in start_dr[i]],
+                                success_s=None if torch.isnan(success_t[i]) else round(float(success_t[i]), 2),
+                                **{name: None if torch.isnan(v[i]) else round(float(v[i]), 2) for name, v in reached.items()})
+                           for i in range(n)])
     if video is not None:
         video.close()
-    print(json.dumps(result, indent=1))
+    print(json.dumps({k: v for k, v in result.items() if k != "per_env"}, indent=1))
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(result, indent=1))
