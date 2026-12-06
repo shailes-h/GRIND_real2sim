@@ -78,6 +78,8 @@ CABLE_ARMATURE = 1e-5          # kg m^2 per cable hinge: conditions the chain of
 HUB_XY_NOISE = 0.02            # m, half-range of the hub's start position around the measured one
 HUB_YAW_NOISE = math.radians(10.0)
 DEMO_FRACTION = 0.5            # of resets that start from a ground-truth replay state (when given)
+DEMO_FOCUS = 0.5               # of those, the share started in the insertion window (plug out, not yet reseated)
+INSERT_WINDOW_S = 30.0         # s after the replay's plug first came out
 SUCCESS_BONUS = 10.0
 REACH_SCALE = 0.03             # m
 RETENTION_FORCE = 8.0          # N; USB-A specifies 10 N minimum extraction when new, cheap hubs hold less
@@ -182,6 +184,7 @@ class PlugUsbEnvCfg(DirectRLEnvCfg):
     prior_decay: int = 1            # ... then env steps of cosine decay to 0
     imitation_weight: float = 0.3   # reward per step for following the prior exactly, times its weight
     end_tail: int | None = None     # with demo states: end episodes this many steps after the replay's last frame
+    prior_inserter: bool = False    # once the plug is out and held, the right arm's prior is the scripted inserter
     sim: SimulationCfg = SimulationCfg(
         dt=1 / 240,
         gravity=(0.0, 0.0, -9.81),
@@ -329,12 +332,22 @@ class PlugUsbEnv(DirectRLEnv):
         self.prior_step0 = 0                     # env steps already trained (a resumed run continues the schedule)
         self.beta = 0.0
         self.ref = None                          # this step's reference (N, 14), when the prior acts
+        self.inserter = None
         if cfg.prior_path:
             self.prior = torch.tensor(np.load(cfg.prior_path)["targets"], dtype=torch.float32, device=self.device)
+            if cfg.prior_inserter:
+                from .expert import Inserter
+                self.inserter = Inserter(self, self.scene_info["hub"]["start_port"])
             if self.demo is not None:
                 assert len(self.prior) == len(self.demo["targets"]), "prior and demo states must be the same replay"
         # the replay's frame each env is at (`ref_k`): the prior's index, and with demo states an episode ends
         # `cfg.end_tail` steps after the replay's last frame, wherever it started
+        self.start_k = torch.full((self.num_envs,), -1, dtype=torch.long, device=self.device)
+        self.success_after_pull = 0.0
+        self.insert_window = (0, 1)
+        if self.demo is not None:
+            out_k = int(self.demo["was_out"].nonzero()[0, 0])
+            self.insert_window = (out_k, min(out_k + int(INSERT_WINDOW_S * 30), len(self.demo["was_out"])))
         self.ref_len = len(self.prior) if self.prior is not None else len(self.demo["targets"]) if self.demo is not None else 0
 
     def _set_pad_friction(self):
@@ -450,7 +463,25 @@ class PlugUsbEnv(DirectRLEnv):
             cols = self.arm_ids[6 * a:6 * a + 6]
             J = jac[:, self.flange_ids[a] - 1][:, :, cols]                     # fixed base: body b is row b - 1
             ref[:, 6 * a:6 * a + 6] += torch.where(moved[:, None], _dls(J, twist), 0.0)
+        if self.inserter is not None:
+            self._insertion_prior(ref)
         return ref
+
+    def _insertion_prior(self, ref: torch.Tensor):
+        """Where the replay's own insertion (open loop in other copies) seldom works, the reference reacts to the
+        plug: out and held, the right arm's reference is its target plus the scripted inserter's next step; seated
+        again, both grippers' references open."""
+        from .expert import ALIGN
+        s = self.task_state()
+        grip_dist = torch.linalg.norm(self.plug_grip_point() - self.tcp()[:, 1], dim=1)
+        held = (grip_dist < HELD_DISTANCE) & (self.gripper_opening()[:, 1] < HELD_OPENING)
+        seated = self.was_out & s["seated"]
+        inserting = self.was_out & held & ~seated
+        step = self.inserter.delta()
+        self.inserter.phase = torch.where(inserting, self.inserter.phase, torch.full_like(self.inserter.phase, ALIGN))
+        ref[:, 6:12] = torch.where(inserting[:, None], self.targets[:, 6:12] + step, ref[:, 6:12])
+        ref[:, 13] = torch.where(inserting, torch.zeros_like(ref[:, 13]), ref[:, 13])
+        ref[:, 12:] = torch.where(seated[:, None], torch.ones_like(ref[:, 12:]), ref[:, 12:])
 
     # ----- control -----
     def set_targets(self, targets: torch.Tensor):
@@ -576,10 +607,13 @@ class PlugUsbEnv(DirectRLEnv):
         pull = near + 2.0 * held * lift
         # phase 2, plug out: in the grasp, shell tip over a port, aligned, then down into it.  A plug knocked out
         # of the grasp earns less than pulling it did (1 + near < 3), so knocking it out never pays.
+        # The port takes the shell only within ~0.6 mm of its axis, so a fine term pays for the last millimetre and
+        # going down pays only there (a coarse term alone barely changes between 1 mm and 0.3 mm off).
         over = 1.0 - torch.tanh(s["lateral"] / 0.01)
+        fine = 1.0 - torch.tanh(s["lateral"] / 0.0015)
         aligned = 1.0 - torch.tanh(s["tilt"] / math.radians(15.0))
         down = 1.0 - torch.tanh(torch.clamp(s["depth"], min=0.0) / 0.01)
-        insert = 1.0 + near + held * (2.0 + 2.0 * over * aligned + 3.0 * over * aligned * down)
+        insert = 1.0 + near + held * (2.0 + 2.0 * over * aligned + 2.0 * fine * aligned + 3.0 * fine * aligned * down)
         # phase 3, seated: let go with both grippers
         release = 10.0 + 2.0 * self.gripper_opening().clamp(0, 1).mean(1)
         phase = torch.where(self.success, torch.full_like(release, 15.0),
@@ -589,6 +623,7 @@ class PlugUsbEnv(DirectRLEnv):
         self.extras["log"] = dict(success=self.success.float().mean(), succeeded=self.succeeded.float().mean(),
                                   out=self.was_out.float().mean(), seated_after_out=(self.was_out & s["seated"]).float().mean(),
                                   out_in_grasp=(self.was_out & (held > 0)).float().mean(),
+                                  success_after_pull=torch.tensor(self.success_after_pull, device=self.device),
                                   broken=self.broken.float().mean())
         hub_shift = torch.linalg.norm(self.hub.data.body_pos_w.torch[:, self.hub_body, :2] - self.scene.env_origins[:, :2]
                                       - self.hub_start[:, :2], dim=1)
@@ -646,7 +681,10 @@ class PlugUsbEnv(DirectRLEnv):
         # or a state of the ground-truth replay
         if self.demo is not None:
             pick = torch.rand(n, device=self.device) < self.cfg.demo_fraction
-            k = torch.randint(0, len(self.demo["robot_q"]), (n,), device=self.device)[pick]
+            k = torch.randint(0, len(self.demo["robot_q"]), (n,), device=self.device)
+            # half of them in the insertion window: the hardest phase gets the most practice
+            focus = torch.randint(self.insert_window[0], self.insert_window[1], (n,), device=self.device)
+            k = torch.where(torch.rand(n, device=self.device) < DEMO_FOCUS, focus, k)[pick]
             offset[pick] = 0.0
             ref_k[pick] = k
             robot_q[pick] = self.demo["robot_q"][k]
@@ -654,6 +692,13 @@ class PlugUsbEnv(DirectRLEnv):
             hub_pose[pick] = self.demo["hub_pose"][k]
             targets[pick] = self.demo["targets"][k]
             was_out[pick] = self.demo["was_out"][k]
+        # episodes that started in the insertion window: how many of them succeeded (running mean, logged)
+        ending = (self.start_k[env_ids] >= self.insert_window[0]) & \
+                 (self.start_k[env_ids] < self.insert_window[1])
+        if ending.any():
+            rate = self.succeeded[env_ids][ending].float().mean()
+            self.success_after_pull = 0.95 * self.success_after_pull + 0.05 * float(rate)
+        self.start_k[env_ids] = ref_k
         hub_pose[:, :3] += self.scene.env_origins[env_ids]
         for asset, pose, q in ((self.robot, robot_pose, robot_q), (self.hub, hub_pose, hub_q)):
             asset.write_root_pose_to_sim_index(root_pose=pose, env_ids=env_ids)
