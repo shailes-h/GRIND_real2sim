@@ -203,7 +203,8 @@ def camera_cfgs(scene: dict, scale: float = IMAGE_SCALE) -> dict:
 OBSERVATIONS = 14 + 14 + 14 + 6 + 7 + 3 + 3 + 3 + 3 + 3 + 6       # see `PlugUsbEnv._get_observations`
 
 
-def make_cfg(scene_path: str, num_envs: int = 16, cameras: bool = False, **overrides) -> PlugUsbEnvCfg:
+def make_cfg(scene_path: str, num_envs: int = 16, cameras: bool = False, image_scale: float = IMAGE_SCALE,
+             **overrides) -> PlugUsbEnvCfg:
     scene = load_scene(scene_path)
     cfg = PlugUsbEnvCfg()
     cfg.scene_path = scene_path
@@ -228,7 +229,7 @@ def make_cfg(scene_path: str, num_envs: int = 16, cameras: bool = False, **overr
     )
     cfg.observation_space = OBSERVATIONS
     if cameras:
-        for name, cam in camera_cfgs(scene).items():
+        for name, cam in camera_cfgs(scene, image_scale).items():
             setattr(cfg.scene, f"{name}_camera", cam)
     for k, v in overrides.items():
         setattr(cfg, k, v)

@@ -105,7 +105,7 @@ The replay works as follows:
 - It writes:
   - `replay.json`, the task state per frame plus when the plug came out and when it was seated;
   - `states.npz`, every frame's simulator state from a copy that succeeded. These are the reset states for training.
-- With `--video` it also renders the three cameras, and `compare` lays them beside the real ones in `side_by_side.mp4` / `.png`.
+- With `--video` it also renders the three cameras of the first copy that succeeded, and `compare` lays them beside the real ones in `side_by_side.mp4` / `.png`. `--video-every 3 --video-scale 0.5` gives 10 fps at 320 × 240 for viewing; the default is the student's 128 × 96.
 
 On the first rig: the plug comes out at 35 s and is reseated at 61 s. Success comes at 82 s in half of the
 copies; GPU physics is not bit-exact, so the copies differ. The simulated hub ends within 1 cm of the real hub's

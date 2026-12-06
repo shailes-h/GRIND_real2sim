@@ -48,7 +48,9 @@ def main():
         stream.width, stream.height = 960, 480
         for i in range(len(sim["frame"])):
             image = Image.fromarray(compose(ep, sim, i))
-            ImageDraw.Draw(image).text((5, 5), f"{sim['frame'][i] / ep.fps:5.1f} s", fill="white")
+            draw = ImageDraw.Draw(image)
+            draw.text((5, 5), f"real  {sim['frame'][i] / ep.fps:5.1f} s", fill="white")
+            draw.text((5, 245), "simulated", fill="white")
             for packet in stream.encode(av.VideoFrame.from_ndarray(np.asarray(image), format="rgb24")):
                 out.mux(packet)
         for packet in stream.encode():

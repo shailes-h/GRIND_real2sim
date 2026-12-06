@@ -35,6 +35,7 @@ def main():
     ap.add_argument("--end", type=float, default=None)
     ap.add_argument("--video", action="store_true", help="also render the three cameras (images.npz, for compare)")
     ap.add_argument("--video-every", type=int, default=6, help="render every n-th recorded frame")
+    ap.add_argument("--video-scale", type=float, help="rendered size relative to the real 640 x 480 (default: the student's)")
     ap.add_argument("--states", action="store_true", help="write states.npz for demo-state resets")
     ap.add_argument("--from-states", type=Path, help="start at --start from this states.npz instead of the recorded start")
     ap.add_argument("--finger-kp", type=float)
@@ -60,6 +61,8 @@ def main():
 
     gripper = {k: v for k, v in dict(finger_kp=args.finger_kp, finger_force=args.finger_force, cable_armature=args.cable_armature,
                                                 physics_dt=args.physics_dt).items() if v is not None}
+    if args.video_scale is not None:
+        gripper["image_scale"] = args.video_scale
     cfg = make_cfg(str(args.scene), num_envs=args.num_envs, cameras=args.video, **gripper)
     cfg.episode_length_s = 1e6
     cfg.hub_xy_noise = cfg.hub_yaw_noise = 0.0
@@ -124,7 +127,7 @@ def main():
             for c in cameras:
                 rgb = env.scene[f"{c}_camera"].data.output["rgb"]
                 rgb = rgb.torch if hasattr(rgb, "torch") else rgb
-                images.setdefault(c, []).append(rgb[0, ..., :3].cpu().numpy().astype(np.uint8))
+                images.setdefault(c, []).append(rgb[..., :3].cpu().numpy().astype(np.uint8))      # every copy
         hub = env.hub.data.body_pos_w.torch[0, env.hub_body] - env.scene.env_origins[0]
         frames.append(dict(t=k / fps, lateral_mm=float(s["lateral"][0]) * 1000, depth_mm=float(s["depth"][0]) * 1000,
                            tilt_deg=float(np.degrees(float(s["tilt"][0]))), port=int(s["port"][0]), out=bool(s["out"][0]),
@@ -147,13 +150,14 @@ def main():
                    per_env=[dict(success=bool(a), lateral_mm=round(float(b) * 1000, 1), depth_mm=round(float(c) * 1000, 1),
                                  tilt_deg=round(float(np.degrees(float(d))), 1), out=bool(e), grippers=np.round(g.cpu().numpy(), 2).tolist())
                             for a, b, c, d, e, g in zip(ever, s["lateral"], s["depth"], s["tilt"], env.was_out, env.gripper_opening())])
-    keep = int(ever.nonzero()[0, 0]) if ever.any() else 0      # states.npz: the first copy that succeeded, else 0
-    if snapshots:
+    keep = int(ever.nonzero()[0, 0]) if ever.any() else 0      # states.npz, images.npz: the first copy that succeeded, else 0
+    if snapshots or images:
         summary["states_from_env"] = keep
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "replay.json").write_text(json.dumps(dict(summary=summary, frames=frames)))
     if images:
-        np.savez_compressed(args.out / "images.npz", **{k: np.stack(v) for k, v in images.items()})
+        np.savez_compressed(args.out / "images.npz", frame=np.asarray(images.pop("frame")),
+                            **{k: np.stack([x[keep] for x in v]) for k, v in images.items()})
     if snapshots:
         np.savez_compressed(args.out / "states.npz", **{k: np.stack([x[k][keep] for x in snapshots]) for k in snapshots[0]})
     print(json.dumps(summary, indent=1))
