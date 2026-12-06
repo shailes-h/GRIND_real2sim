@@ -5,8 +5,10 @@ Built from scene.json (`grind.tasks.plug_usb.build`).  Many copies run side by s
 Success (the task's definition, same in every use: replay, reward, evaluation): the plug is seated in one of
 the hub's USB-A ports and neither gripper holds anything.  Seated: the shell tip within `SEAT_LATERAL` of the
 port axis, within `SEAT_DEPTH` of the bottom of its insertion, and the plug axis within `SEAT_TILT` of the
-port axis.  When an episode starts with the plug in a port, it must first come out (`was_out`): the tip
-more than `OUT_HEIGHT` above the top face.
+port axis.  When an episode starts with the plug in a port, it must first come out (`was_out`): the shell
+tip in no port (more than `IN_PORT_LATERAL` off every port's axis, or more than `OUT_HEIGHT` above the top
+face).  Success must hold for `SUCCESS_HOLD` steps with the hub upright, so a plug passing through a seated
+pose does not count.
 
 Control is the real robot's: joint position targets for six joints per arm through a PD servo with the real
 gains (gravity is compensated on the real arm and switched off on the simulated links), and a gripper
@@ -15,10 +17,17 @@ opening in [0, 1] driving both fingers.  The policy acts at 30 Hz like the recor
 Episodes start at the recorded start (hub pose randomised by `HUB_XY_NOISE`, `HUB_YAW_NOISE`) or, with a
 `demo_path`, at a state of the ground-truth replay (`grind.tasks.plug_usb.replay --states`), so every phase of
 the task is met from the start of training.  Reward, by phase: reach the plug and pull it out; once out, bring
-the shell tip over a port and push it in, aligned; once seated, open both grippers.  Each later phase earns
+the shell tip over a port and push it in, aligned; once seated, open both grippers.  Lifting and inserting pay
+only while the right gripper holds the plug, so knocking it out earns less than pulling it.  Each later phase earns
 more per step than any earlier one; the success state itself earns the most and is kept until the episode
 ends (ending the episode at success would make holding on, seated, pay more than letting go), and reaching it
 first adds `SUCCESS_BONUS`.
+
+Action prior (APEX, Sood et al. 2025): with a `prior_path`, the joint targets of a successful ground-truth
+replay pull the commanded targets toward the reference frame the episode is at: sent = (policy + b ref) / (1 + b),
+the target form of APEX's added PD term b Kp (ref - q).  The reference is shifted for the episode's hub pose
+(one damped least-squares step per arm), b decays from 1 to 0 over training (`prior_weight`), and an imitation
+reward, scaled by b, pays for following it.  With b = 0 the policy acts alone, as on the real robot.
 """
 from __future__ import annotations
 
@@ -43,6 +52,12 @@ SEAT_LATERAL = 0.0015          # m
 SEAT_DEPTH = 0.003             # m
 SEAT_TILT = math.radians(8.0)
 OUT_HEIGHT = 0.003             # m, shell tip above the hub's top face
+IN_PORT_LATERAL = 0.003        # m, shell tip off a port's axis beyond which it is in no port
+SUCCESS_HOLD = 15              # policy steps (0.5 s) the success state must last
+UPRIGHT = math.cos(math.radians(20.0))   # hub z axis . world z above this: the hub lies on its base
+IMITATION_SIGMA = 0.1          # rad, joint error scale of the imitation reward
+HELD_DISTANCE = 0.04           # m, right TCP to the plug body's centre (the GT grasp: 15-31 mm) ...
+HELD_OPENING = 0.3             # ... and the right gripper closed below this: the plug is in the grasp
 RELEASED = 0.35                # gripper opening above which a gripper counts as released (1 = open; holding the plug: 0.17)
 
 ARM_KP = (80.0, 80.0, 80.0, 10.0, 10.0, 10.0)      # N m/rad, the real controller (i2rt yam_v1.yml)
@@ -157,6 +172,11 @@ class PlugUsbEnvCfg(DirectRLEnvCfg):
     terminate_on_success: bool = False
     retention_force: float = RETENTION_FORCE
     retention_range: tuple[float, float] | None = RETENTION_RANGE     # None: always `retention_force`
+    prior_path: str | None = None   # states.npz of a successful ground-truth replay: its `targets` are the action prior
+    prior_hold: int = 0             # env steps at full prior weight ...
+    prior_decay: int = 1            # ... then env steps of cosine decay to 0
+    imitation_weight: float = 0.3   # reward per step for following the prior exactly, times its weight
+    end_tail: int | None = None     # with demo states: end episodes this many steps after the replay's last frame
     sim: SimulationCfg = SimulationCfg(
         dt=1 / 240,
         gravity=(0.0, 0.0, -9.81),
@@ -288,6 +308,20 @@ class PlugUsbEnv(DirectRLEnv):
             d = np.load(cfg.demo_path)
             self.demo = {k: torch.tensor(d[k], dtype=torch.float32, device=self.device) for k in d.files}
             self.demo["was_out"] = self.demo["was_out"].bool()
+        self.success_steps = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+        self.prior = None                        # (K, 14) reference targets, frame k = k / 30 s into the replay
+        self.ref_k = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+        self.hub_offset = torch.zeros(self.num_envs, 3, device=self.device)     # x, y, yaw from the measured pose
+        self.prior_step0 = 0                     # env steps already trained (a resumed run continues the schedule)
+        self.beta = 0.0
+        self.ref = None                          # this step's reference (N, 14), when the prior acts
+        if cfg.prior_path:
+            self.prior = torch.tensor(np.load(cfg.prior_path)["targets"], dtype=torch.float32, device=self.device)
+            if self.demo is not None:
+                assert len(self.prior) == len(self.demo["targets"]), "prior and demo states must be the same replay"
+        # the replay's frame each env is at (`ref_k`): the prior's index, and with demo states an episode ends
+        # `cfg.end_tail` steps after the replay's last frame, wherever it started
+        self.ref_len = len(self.prior) if self.prior is not None else len(self.demo["targets"]) if self.demo is not None else 0
 
     def _set_pad_friction(self):
         """Fingertip collision shapes get the pads' friction (the imported robot has one default material)."""
@@ -361,8 +395,48 @@ class PlugUsbEnv(DirectRLEnv):
         depth = d[idx, port, 2]
         seated = (lateral[idx, port] < SEAT_LATERAL) & (depth.abs() < SEAT_DEPTH) & (tilt < SEAT_TILT)
         released = (self.gripper_opening() > RELEASED).all(1)
+        in_port = (lateral[idx, port] < IN_PORT_LATERAL) & (rel[:, 2] < self.top_z + OUT_HEIGHT)
         return dict(rel=rel, axis=axis, port=port, lateral=lateral[idx, port], depth=depth, tilt=tilt, seated=seated,
-                    out=rel[:, 2] > self.top_z + OUT_HEIGHT, released=released)
+                    out=~in_port, released=released)
+
+    def hub_upright(self) -> torch.Tensor:
+        from isaaclab.utils.math import quat_apply
+        q = self.hub.data.body_quat_w.torch[:, self.hub_body]
+        z = torch.zeros(len(q), 3, device=self.device)
+        z[:, 2] = 1.0
+        return quat_apply(q, z)[:, 2] > UPRIGHT
+
+    # ----- action prior -----
+    def prior_weight(self) -> float:
+        t = self.common_step_counter + self.prior_step0
+        if t < self.cfg.prior_hold:
+            return 1.0
+        x = (t - self.cfg.prior_hold) / max(self.cfg.prior_decay, 1)
+        return 0.5 * (1.0 + math.cos(math.pi * x)) if x < 1.0 else 0.0
+
+    def reference(self) -> torch.Tensor:
+        """(N, 14) the prior's targets at each env's reference frame, arms shifted for its hub pose: the flange
+        displacement the hub's offset implies, mapped to joints by one damped least-squares step."""
+        from .expert import _dls
+        ref = self.prior[self.ref_k.clamp(max=len(self.prior) - 1)].clone()
+        moved = self.hub_offset.abs().sum(1) > 0
+        if not moved.any():
+            return ref
+        c = self.hub.data.default_root_pose.torch[:, :2]                       # the measured hub, env frame
+        dx, dy, yaw = self.hub_offset.unbind(1)
+        cos, sin = torch.cos(yaw), torch.sin(yaw)
+        jac = self.robot.data.body_link_jacobian_w.torch
+        for a in range(2):
+            p = self.robot.data.body_pos_w.torch[:, self.flange_ids[a], :2] - self.scene.env_origins[:, :2]
+            r = p - c
+            moved_p = torch.stack([cos * r[:, 0] - sin * r[:, 1], sin * r[:, 0] + cos * r[:, 1]], 1) + c
+            twist = torch.zeros(self.num_envs, 6, 1, device=self.device)
+            twist[:, :2, 0] = moved_p + torch.stack([dx, dy], 1) - p
+            twist[:, 5, 0] = yaw
+            cols = self.arm_ids[6 * a:6 * a + 6]
+            J = jac[:, self.flange_ids[a] - 1][:, :, cols]                     # fixed base: body b is row b - 1
+            ref[:, 6 * a:6 * a + 6] += torch.where(moved[:, None], _dls(J, twist), 0.0)
+        return ref
 
     # ----- control -----
     def set_targets(self, targets: torch.Tensor):
@@ -376,6 +450,12 @@ class PlugUsbEnv(DirectRLEnv):
         limits = self.robot.data.soft_joint_pos_limits.torch[:, self.arm_ids]        # the real arm cannot go further
         self.targets[:, :12] = torch.maximum(torch.minimum(self.targets[:, :12], limits[..., 1]), limits[..., 0])
         self.targets[:, 12:] = 0.5 * (self.actions[:, 12:] + 1.0)
+        self.ref = None
+        self.ref_k += 1
+        if self.prior is not None:
+            self.beta = self.prior_weight()
+            if self.beta > 0:
+                self.ref = self.reference()
 
     def _move_wrist_cameras(self):
         """The imported robot's links are instance proxies, so a camera cannot be parented to one: put each wrist
@@ -390,10 +470,11 @@ class PlugUsbEnv(DirectRLEnv):
     def _apply_action(self):
         if self.wrist_cameras:
             self._move_wrist_cameras()
+        sent = self.targets if self.ref is None else (self.targets + self.beta * self.ref) / (1.0 + self.beta)
         q = self.robot.data.joint_pos.torch.clone()
-        q[:, self.arm_ids] = self.targets[:, :12]
+        q[:, self.arm_ids] = sent[:, :12]
         for a in range(2):
-            q[:, self.finger_ids[a]] = (self.targets[:, 12 + a].clamp(0, 1) * self.stroke)[:, None]
+            q[:, self.finger_ids[a]] = (sent[:, 12 + a].clamp(0, 1) * self.stroke)[:, None]
         self.robot.set_joint_position_target_index(target=q)
         self._apply_retention()
 
@@ -434,7 +515,8 @@ class PlugUsbEnv(DirectRLEnv):
                          torch.stack([s["lateral"] / 0.01, s["depth"] / 0.01, s["out"].float()], 1),
                          torch.stack([s["seated"].float(), s["released"].float(), self.was_out.float(),
                                       self.episode_length_buf.float() / self.max_episode_length,
-                                      torch.zeros_like(s["depth"]), torch.zeros_like(s["depth"])], 1)], 1)
+                                      self.ref_k.float() / max(self.ref_len, 1),
+                                      torch.full_like(s["depth"], self.beta)], 1)], 1)
         out = {"policy": torch.nan_to_num(obs, 0.0, 0.0, 0.0)}    # a broken copy (see `is_broken`) restarts
         if self.wrist_cameras:                 # the student: what the real robot has
             out["proprio"] = torch.cat([arm_q, 0.1 * arm_dq, self.targets,
@@ -454,17 +536,21 @@ class PlugUsbEnv(DirectRLEnv):
     def _get_rewards(self) -> torch.Tensor:
         s = self.task_state()
         self.was_out |= s["out"]
-        self.success = s["seated"] & s["released"] & self.was_out
+        done = s["seated"] & s["released"] & self.was_out & self.hub_upright()
+        self.success_steps = torch.where(done, self.success_steps + 1, torch.zeros_like(self.success_steps))
+        self.success = self.success_steps >= SUCCESS_HOLD
         grip_dist = torch.linalg.norm(self.plug_grip_point() - self.tcp()[:, 1], dim=1)
         near = 1.0 - torch.tanh(grip_dist / REACH_SCALE)
-        # phase 1, plug still in its first port: reach it and pull it out
+        held = ((grip_dist < HELD_DISTANCE) & (self.gripper_opening()[:, 1] < HELD_OPENING)).float()
+        # phase 1, plug still in its first port: reach it, grasp it and pull it out (lifting pays only in the grasp)
         lift = torch.clamp((s["rel"][:, 2] - self.seat_z) / (self.top_z + OUT_HEIGHT - self.seat_z), 0.0, 1.0)
-        pull = near + 2.0 * lift
-        # phase 2, plug out: shell tip over a port, aligned, then down into it
+        pull = near + 2.0 * held * lift
+        # phase 2, plug out: in the grasp, shell tip over a port, aligned, then down into it.  A plug knocked out
+        # of the grasp earns less than pulling it did (1 + near < 3), so knocking it out never pays.
         over = 1.0 - torch.tanh(s["lateral"] / 0.01)
         aligned = 1.0 - torch.tanh(s["tilt"] / math.radians(15.0))
         down = 1.0 - torch.tanh(torch.clamp(s["depth"], min=0.0) / 0.01)
-        insert = 3.0 + near + 2.0 * over * aligned + 3.0 * over * aligned * down
+        insert = 1.0 + near + held * (2.0 + 2.0 * over * aligned + 3.0 * over * aligned * down)
         # phase 3, seated: let go with both grippers
         release = 10.0 + 2.0 * self.gripper_opening().clamp(0, 1).mean(1)
         phase = torch.where(self.success, torch.full_like(release, 15.0),
@@ -473,6 +559,7 @@ class PlugUsbEnv(DirectRLEnv):
         self.succeeded |= self.success
         self.extras["log"] = dict(success=self.success.float().mean(), succeeded=self.succeeded.float().mean(),
                                   out=self.was_out.float().mean(), seated_after_out=(self.was_out & s["seated"]).float().mean(),
+                                  out_in_grasp=(self.was_out & (held > 0)).float().mean(),
                                   broken=self.broken.float().mean())
         hub_shift = torch.linalg.norm(self.hub.data.body_pos_w.torch[:, self.hub_body, :2] - self.scene.env_origins[:, :2]
                                       - self.hub_start[:, :2], dim=1)
@@ -480,6 +567,11 @@ class PlugUsbEnv(DirectRLEnv):
         self.previous_actions = self.actions.clone()
         reward = 0.1 * phase + SUCCESS_BONUS * first.float() - 2.0 * torch.clamp(hub_shift - 0.05, min=0.0) \
             - 0.005 * rate - 0.002 * (self.actions[:, :12] ** 2).sum(1)
+        if self.prior is not None:
+            self.extras["log"]["prior_weight"] = torch.tensor(self.beta, device=self.device)
+        if self.ref is not None:
+            err = ((self.robot.data.joint_pos.torch[:, self.arm_ids] - self.ref[:, :12]) ** 2).mean(1)
+            reward = reward + self.cfg.imitation_weight * self.beta * torch.exp(-err / IMITATION_SIGMA ** 2)
         return torch.where(self.broken, torch.zeros_like(reward), torch.nan_to_num(reward))
 
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
@@ -487,6 +579,8 @@ class PlugUsbEnv(DirectRLEnv):
         fell = hub_z < self.scene_info["table_z"] - 0.05
         self.broken = self.is_broken()
         timeout = self.episode_length_buf >= self.max_episode_length - 1
+        if self.ref_len and self.cfg.end_tail is not None:
+            timeout |= self.ref_k >= self.ref_len - 1 + self.cfg.end_tail
         return (self.success & self.cfg.terminate_on_success) | fell | self.broken, timeout
 
     def is_broken(self) -> torch.Tensor:
@@ -518,10 +612,14 @@ class PlugUsbEnv(DirectRLEnv):
         targets = torch.zeros(n, 14, device=self.device)
         targets[:, :6], targets[:, 6:12], targets[:, 12], targets[:, 13] = start[:, 0:6], start[:, 7:13], start[:, 6], start[:, 13]
         was_out = torch.zeros(n, dtype=torch.bool, device=self.device)
+        offset = torch.cat([shift, dyaw[:, None]], 1)
+        ref_k = torch.zeros(n, dtype=torch.long, device=self.device)
         # or a state of the ground-truth replay
         if self.demo is not None:
             pick = torch.rand(n, device=self.device) < self.cfg.demo_fraction
             k = torch.randint(0, len(self.demo["robot_q"]), (n,), device=self.device)[pick]
+            offset[pick] = 0.0
+            ref_k[pick] = k
             robot_q[pick] = self.demo["robot_q"][k]
             hub_q[pick] = self.demo["hub_q"][k]
             hub_pose[pick] = self.demo["hub_pose"][k]
@@ -536,6 +634,9 @@ class PlugUsbEnv(DirectRLEnv):
         self.hub_start[env_ids, :2] = hub_pose[:, :2] - self.scene.env_origins[env_ids, :2]
         self.targets[env_ids] = targets
         self.was_out[env_ids] = was_out
+        self.hub_offset[env_ids] = offset
+        self.ref_k[env_ids] = ref_k
+        self.success_steps[env_ids] = 0
         self.success[env_ids] = False
         self.succeeded[env_ids] = False
         self.previous_actions[env_ids] = 0.0
@@ -563,6 +664,7 @@ class PlugUsbEnv(DirectRLEnv):
         self.robot.set_joint_position_target_index(target=state["robot_q"], env_ids=env_ids)
         self.targets[env_ids] = state["targets"]
         self.was_out[env_ids] = state["was_out"].bool()
+        self.success_steps[env_ids] = 0
         self.success[env_ids] = False
         self.succeeded[env_ids] = False
 

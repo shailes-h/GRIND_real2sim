@@ -7,6 +7,9 @@ The teacher sees the simulator's state (joints, hub, plug, task progress).  Epis
 recorded start (with the hub's pose randomised) or at a state of the ground-truth replay (`--demo`), so the
 policy meets every phase of the task from the first iteration.  The vision student is distilled from it
 (`grind.tasks.plug_usb.distill`).
+
+`--prior` also makes the replay an action prior (APEX): its joint targets pull the policy's for the first
+`--prior-hold` iterations, then less and less over `--prior-decay` iterations, after which the policy acts alone.
 """
 from __future__ import annotations
 
@@ -51,6 +54,10 @@ def main():
     ap.add_argument("--steps", type=int, default=32, help="env steps per env per PPO iteration")
     ap.add_argument("--resume", type=Path, help="checkpoint to continue from")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--prior", action="store_true", help="use the --demo replay as an action prior (APEX)")
+    ap.add_argument("--prior-hold", type=int, default=200, help="iterations at full prior weight")
+    ap.add_argument("--prior-decay", type=int, default=800, help="iterations of decay to no prior")
+    ap.add_argument("--episode-s", type=float, help="episode length (env default if not given)")
     args = ap.parse_args()
 
     import warp as wp
@@ -67,6 +74,15 @@ def main():
     torch.manual_seed(args.seed)
     cfg = make_cfg(str(args.scene), num_envs=args.num_envs, demo_path=str(args.demo) if args.demo else None)
     cfg.seed = args.seed
+    if args.prior:
+        assert args.demo, "--prior needs --demo"
+        cfg.prior_path = str(args.demo)
+        cfg.prior_hold, cfg.prior_decay = args.prior_hold * args.steps, args.prior_decay * args.steps
+    if args.episode_s:
+        cfg.episode_length_s = args.episode_s
+    if args.prior:              # episodes run to the replay's end (+5 s) wherever they start, so from the start: ~95 s
+        cfg.end_tail = 150
+        cfg.episode_length_s = max(cfg.episode_length_s, 100.0)
     env = RslRlVecEnvWrapper(PlugUsbEnv(cfg), clip_actions=1.0)
     agent = agent_cfg(args.out, args.iterations, args.steps)
     agent.seed = args.seed
@@ -75,6 +91,7 @@ def main():
     runner = create_rsl_rl_runner(env, agent, log_dir=str(args.out))
     if args.resume:
         runner.load(str(args.resume))
+        env.unwrapped.prior_step0 = runner.current_learning_iteration * args.steps
     runner.learn(num_learning_iterations=args.iterations, init_at_random_ep_len=True)
     env.close()
     app.close()

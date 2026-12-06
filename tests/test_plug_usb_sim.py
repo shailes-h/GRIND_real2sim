@@ -20,3 +20,16 @@ def test_replay_start_is_stable_with_the_plug_seated(tmp_path):
     assert all(f["seated"] and f["port"] == 6 for f in frames)
     hub = [f["hub"] for f in frames]
     assert max(abs(a - b) for a, b in zip(hub[0], hub[-1])) < 0.002          # the hub rests where it was put
+
+
+STATES = Path("runs/live/scenes/plug_usb/replay/states.npz")
+
+
+@pytest.mark.skipif(not LAB or not STATES.exists(), reason="needs Isaac Lab and a ground-truth replay's states.npz")
+def test_success_rule_on_built_states():
+    env = dict(os.environ, OMNI_KIT_ACCEPT_EULA="YES")
+    run = subprocess.run([LAB, "-m", "grind.tasks.plug_usb.check_success", str(SCENE), "--states", str(STATES)],
+                         env=env, capture_output=True, text=True, timeout=900)
+    rows = [json.loads(line) for line in run.stdout.splitlines() if line.startswith("{")]
+    assert len(rows) == 7 and all(r["ok"] for r in rows), rows
+    assert run.returncode == 0

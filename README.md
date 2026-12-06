@@ -7,7 +7,8 @@ on the real robot, and what it does there feeds the next round of simulation upd
 
 The first task is **plug_usb**: pull a USB plug out of its port on a hub and seat it again.
 Success, the same rule in replay, reward and evaluation: the plug is seated in a USB-A port (after having been
-out) and both grippers are open.
+out of every port) and both grippers are open, for 0.5 s, with the hub upright. `check_success` tests the rule on
+states built to pass it or fool it.
 
 ```
 rig ──identify──► rig.json ──record──► GT episode ──calibrate──► camera + arm poses
@@ -114,8 +115,10 @@ final pose.
 ## 4. Train in simulation
 
 ```sh
-$GRIND_LAB_PYTHON -m grind.tasks.plug_usb.train runs/live/scenes/plug_usb/scene.json --num-envs 2048 \
-    --demo runs/live/scenes/plug_usb/replay/states.npz --out runs/live/policies/plug_usb/teacher
+$GRIND_LAB_PYTHON -m grind.tasks.plug_usb.check_success runs/live/scenes/plug_usb/scene.json \
+    --states runs/live/scenes/plug_usb/replay/states.npz
+$GRIND_LAB_PYTHON -m grind.tasks.plug_usb.train runs/live/scenes/plug_usb/scene.json --num-envs 16384 --steps 24 \
+    --demo runs/live/scenes/plug_usb/replay/states.npz --prior --out runs/live/policies/plug_usb/teacher
 $GRIND_LAB_PYTHON -m grind.tasks.plug_usb.evaluate runs/live/scenes/plug_usb/scene.json \
     --teacher runs/live/policies/plug_usb/teacher/model_1499.pt --num-envs 512
 $GRIND_LAB_PYTHON -m grind.tasks.plug_usb.distill runs/live/scenes/plug_usb/scene.json \
@@ -131,12 +134,25 @@ $GRIND_LAB_PYTHON -m grind.tasks.plug_usb.evaluate runs/live/scenes/plug_usb/sce
 - Each episode starts either at the recorded start, with the hub moved ±2 cm and ±10°, or at a GT replay state.
 - Randomised per episode: the hub's pose and the plug's retention force (4–12 N).
 - The reward follows the task's phases:
-  1. reach and pull out;
+  1. reach, grasp and pull out;
   2. bring the tip over a port, aligned, and push it down;
   3. open both grippers.
 
-  Each phase pays more than the one before, success pays most, and the first success adds a bonus.
-- 2048 copies run at about 8.8k policy steps/s (70k physics steps/s, 240 Hz physics). One PPO iteration takes about 7.5 s.
+  Each phase pays more than the one before, success pays most, and the first success adds a bonus. Lifting and
+  inserting pay only while the right gripper holds the plug, so knocking it out pays less than pulling it.
+- **Action prior** (`--prior`, after [APEX](https://github.com/marmotlab/APEX)): the joint targets of the
+  successful replay pull the policy's targets toward the replay's frame the episode is at, shifted for the
+  episode's hub pose. The pull is full for `--prior-hold` iterations and then fades out over `--prior-decay`;
+  while it lasts, following it is rewarded too. After that the policy acts alone, as on the robot. Episodes run
+  to 5 s after the replay's end, wherever they start (about 95 s from the recorded start).
+- Throughput (1× RTX 5090, 240 Hz physics, 30 Hz policy):
+
+| Copies | Policy steps/s |
+|---|---|
+| 2048 | 8.9k |
+| 4096 | 15k |
+| 8192 | 24k |
+| 16384 | 33k |
 
 **Student**
 - Sees only what the real robot has:
@@ -144,7 +160,10 @@ $GRIND_LAB_PYTHON -m grind.tasks.plug_usb.evaluate runs/live/scenes/plug_usb/sce
   - joint angles and velocities;
   - its last targets;
   - the time.
-- Network: one small CNN per camera, then an MLP.
+- Network: a frozen DINOv3 ViT-S/16 (21.6 M parameters, the smallest DINOv3, weights from Hugging Face, gated)
+  shared by the cameras, a small trained head per camera that keeps the patch grid, then an MLP; about 1 M
+  trained parameters. `--encoder cnn` uses one small CNN per camera instead. The encoder adds about 35 ms per
+  step for 256 copies × 3 cameras at 128 × 96 on the GPU.
 - Learns the teacher's actions in its own rollouts (DAgger).
 - `export/` holds `student_jit.pt` and `policy.json`, which is everything `deploy` needs.
 
